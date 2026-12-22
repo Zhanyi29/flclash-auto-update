@@ -1,0 +1,25 @@
+{
+  "tutorial_url": "https://your-provider.example.com/user/tutorial?os=Windows&client=Flclash",
+  "flclash_exe": "",
+  "flclash_data_dir": "",
+  "profile_id": "",
+  "mixed_port": 0,
+  "health_check_url": "https://www.gstatic.com/generate_204",
+  "health_check_timeout": 8.0,
+  "health_check_retries": 2,
+  "user_agent": "clash.meta",
+  "allow_insecure_ip_tls": false,
+  "preferred_group": "🔰国外流量",
+  "preferred_node_patterns": [
+    "Pro-日本-BGP-01",
+    "Pro-日本-BGP",
+    "日本",
+    "JP"
+  ],
+  "reorder_preferred_nodes": true,
+  "browser_channel": "auto",
+  "login_wait_seconds": 180,
+  "backup_keep": 5,
+  "daily_schedule_time": "09:00",
+  "state_dir": ""
+}

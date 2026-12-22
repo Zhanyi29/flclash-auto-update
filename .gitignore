@@ -1,0 +1,26 @@
+# Local configuration & runtime state (contains private subscription URLs / paths)
+config.json
+state.json
+backups/
+browser-profile/
+logs/
+*.log
+*.lock
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# OS / Editor
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
