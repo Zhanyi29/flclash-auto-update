@@ -1,15 +1,22 @@
-"""Browser-based subscription URL extraction using an isolated Playwright profile.
+"""Browser-based subscription URL extraction using an isolated browser profile.
 
 Never attempts to solve, click through, or bypass CAPTCHAs, Cloudflare Turnstile,
-or any anti-bot challenge. When a login wall or challenge is detected, execution
-pauses and prompts the user to complete it manually in a visible browser window.
+or any anti-bot challenge. For manual login, launches the user's genuine
+unmodified Microsoft Edge or Google Chrome executable with an isolated
+``--user-data-dir`` (no Playwright automation flags) so human verification works
+normally; once the user closes that window, Playwright reads the session using
+the matching browser channel to extract the subscription URL.
 """
 
 from __future__ import annotations
 
 import html
+import ipaddress
 import logging
+import os
 import re
+import shutil
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -169,6 +176,178 @@ def _is_login_or_challenge_page(page: Any) -> tuple[bool, str]:
     return False, ""
 
 
+_MULTI_PART_TLDS = frozenset(
+    {
+        "com.cn",
+        "net.cn",
+        "org.cn",
+        "gov.cn",
+        "edu.cn",
+        "co.uk",
+        "org.uk",
+        "ac.uk",
+        "com.hk",
+        "co.jp",
+        "ne.jp",
+        "or.jp",
+        "com.tw",
+        "com.sg",
+        "com.au",
+    }
+)
+
+
+def _same_base_domain(host_a: str, host_b: str) -> bool:
+    """Return True if two hostnames match or share the same registrable base domain."""
+    a = (host_a or "").strip().lower().rstrip(".")
+    b = (host_b or "").strip().lower().rstrip(".")
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    try:
+        ipaddress.ip_address(a)
+        return False
+    except ValueError:
+        pass
+    try:
+        ipaddress.ip_address(b)
+        return False
+    except ValueError:
+        pass
+
+    parts_a = a.split(".")
+    parts_b = b.split(".")
+    if len(parts_a) < 2 or len(parts_b) < 2:
+        return False
+
+    tail_a = ".".join(parts_a[-2:])
+    tail_b = ".".join(parts_b[-2:])
+    suffix_len = 3 if tail_a in _MULTI_PART_TLDS or tail_b in _MULTI_PART_TLDS else 2
+    if len(parts_a) < suffix_len or len(parts_b) < suffix_len:
+        return False
+    return parts_a[-suffix_len:] == parts_b[-suffix_len:]
+
+
+def _native_browser_candidates(channel: str) -> list[Path]:
+    """Return candidate executable paths for a genuine Windows Edge or Chrome install."""
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    program_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    local_app_data = os.environ.get("LOCALAPPDATA", "")
+
+    candidates: list[Path] = []
+    if channel == "msedge":
+        which_names = ("msedge", "msedge.exe")
+        rel_path = Path("Microsoft") / "Edge" / "Application" / "msedge.exe"
+        roots = (program_files_x86, program_files, local_app_data)
+    elif channel == "chrome":
+        which_names = ("chrome", "chrome.exe")
+        rel_path = Path("Google") / "Chrome" / "Application" / "chrome.exe"
+        roots = (program_files, program_files_x86, local_app_data)
+    else:
+        return candidates
+
+    seen: set[str] = set()
+    for name in which_names:
+        found = shutil.which(name)
+        if found:
+            norm = os.path.normcase(found)
+            if norm not in seen:
+                seen.add(norm)
+                candidates.append(Path(found))
+
+    for root in roots:
+        if not root:
+            continue
+        p = Path(root) / rel_path
+        norm = os.path.normcase(str(p))
+        if norm not in seen:
+            seen.add(norm)
+            candidates.append(p)
+
+    return candidates
+
+
+def _find_native_browser(browser_channel: str = "auto") -> tuple[str, Path] | None:
+    """Locate an installed genuine msedge or chrome executable matching ``browser_channel``."""
+    normalized = (browser_channel or "auto").strip().lower()
+    if normalized == "auto":
+        order = ("msedge", "chrome")
+    elif normalized == "chrome":
+        order = ("chrome",)
+    elif normalized == "msedge":
+        order = ("msedge",)
+    else:
+        return None
+
+    for channel in order:
+        for candidate in _native_browser_candidates(channel):
+            if candidate.is_file():
+                logger.debug("Found native browser '%s': %s", channel, candidate)
+                return channel, candidate
+
+    return None
+
+
+def _channel_profile_dir(profile_dir: Path, channel: str | None) -> Path:
+    """Return a channel-isolated profile directory so Edge/Chrome cookie stores never collide."""
+    if channel:
+        return profile_dir / channel
+    return profile_dir
+
+
+def _launch_native_browser_for_login(
+    exe: Path,
+    tutorial_url: str,
+    profile_dir: Path,
+    wait_seconds: int = 300,
+) -> None:
+    """Launch an unmodified native browser directly for manual login and human verification.
+
+    Uses an isolated ``--user-data-dir`` and ``--no-proxy-server`` with zero automation,
+    CDP, or evasion flags. Waits for the user to close the browser window so Chromium
+    flushes its cookie database cleanly before Playwright reads it.
+    """
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        str(exe),
+        f"--user-data-dir={profile_dir}",
+        "--no-proxy-server",
+        "--no-first-run",
+        "--no-default-browser-check",
+        tutorial_url,
+    ]
+    logger.info(
+        "Launching unmodified native browser (%s) for manual login: %s",
+        exe.name,
+        redact_url(tutorial_url),
+    )
+    print(
+        "\n[操作提示] 已启动原版浏览器（无自动化标记），请在弹出窗口中完成：\n"
+        "  1. 正常登录账号（务必勾选“记住我”）并完成人机验证；\n"
+        "  2. 确认浏览器已打开 FlClash 教程页；\n"
+        "  3. 关闭该浏览器窗口，脚本将自动继续提取订阅链接。\n",
+        flush=True,
+    )
+    notify(
+        "FlClash Auto-Update 需要登录",
+        "请在弹出的原版浏览器中登录并勾选“记住我”，进入教程页后关闭该窗口。",
+    )
+
+    proc = subprocess.Popen(cmd)
+    try:
+        proc.wait(timeout=max(1, wait_seconds))
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"Timed out after {wait_seconds}s waiting for the login browser window "
+            f"({exe.name}) to close."
+        ) from exc
+
+    # Brief settle window so Chromium flushes Cookies / Local State SQLite files to disk.
+    time.sleep(1.5)
+    logger.info("Native browser window closed; continuing with saved profile.")
+
+
 def _resolve_browser_channels(browser_channel: str) -> list[str | None]:
     """Return ordered Playwright channel candidates to try when launching Chromium."""
     normalized = (browser_channel or "auto").strip().lower()
@@ -242,7 +421,7 @@ def _poll_for_subscription_url(
     """Poll the page passively until a subscription URL is available or timeout expires."""
     deadline = time.monotonic() + max(1, wait_seconds)
     tutorial_parsed = urlparse(tutorial_url)
-    tutorial_host = tutorial_parsed.netloc.lower()
+    tutorial_host = (tutorial_parsed.hostname or tutorial_parsed.netloc).lower()
     tutorial_path = tutorial_parsed.path.lower()
 
     saw_login_page = False
@@ -261,9 +440,10 @@ def _poll_for_subscription_url(
                         saw_login_page = True
                 elif saw_login_page:
                     cur = urlparse(page.url or "")
+                    cur_host = (cur.hostname or cur.netloc).lower()
                     if (
-                        cur.netloc.lower() == tutorial_host
-                        and cur.path.lower() != tutorial_path
+                        _same_base_domain(cur_host, tutorial_host)
+                        and (cur.path.lower() != tutorial_path or cur_host != tutorial_host)
                         and not any(m in cur.path.lower() for m in _LOGIN_PATH_MARKERS)
                     ):
                         logger.info(
@@ -300,52 +480,178 @@ def _import_sync_playwright() -> Any:
     return sync_playwright
 
 
+def _read_url_with_playwright(
+    tutorial_url: str,
+    profile_dir: Path,
+    browser_channel: str,
+    headless: bool,
+    wait_seconds: float,
+    allow_post_login_redirect: bool = False,
+    stop_on_block: bool = True,
+) -> tuple[str | None, str]:
+    """Open ``tutorial_url`` with Playwright and attempt to extract the subscription URL.
+
+    Always closes the Playwright context before returning ``(sub_url, reason)``.
+    """
+    sync_playwright = _import_sync_playwright()
+    reason = "subscription link not found"
+
+    with sync_playwright() as p:
+        context = _launch_persistent_context(
+            p,
+            profile_dir=profile_dir,
+            headless=headless,
+            browser_channel=browser_channel,
+        )
+        try:
+            page = _get_or_create_page(context)
+            mode_label = "headless" if headless else "visible"
+            logger.info(
+                "Trying %s browser extraction (channel=%s): %s",
+                mode_label,
+                browser_channel,
+                redact_url(tutorial_url),
+            )
+            try:
+                page.goto(tutorial_url, wait_until="domcontentloaded", timeout=30_000)
+            except Exception as exc:
+                reason = f"navigation error: {exc}"
+                logger.warning("%s navigation failed: %s", mode_label.capitalize(), exc)
+                return None, reason
+
+            if allow_post_login_redirect:
+                sub_url = _poll_for_subscription_url(
+                    page,
+                    tutorial_url=tutorial_url,
+                    wait_seconds=max(1, int(wait_seconds)),
+                    allow_post_login_redirect=True,
+                )
+                if sub_url:
+                    return sub_url, ""
+                return None, "timed out or window closed"
+
+            deadline = time.monotonic() + max(1.0, wait_seconds)
+            while time.monotonic() < deadline:
+                try:
+                    sub_url = extract_sub_url_from_html_or_dom(page)
+                    if sub_url:
+                        return sub_url, ""
+                    if stop_on_block:
+                        blocked, block_reason = _is_login_or_challenge_page(page)
+                        if blocked:
+                            return None, block_reason
+                except Exception as exc:
+                    if _is_closed_error(exc):
+                        return None, "browser window closed"
+                    logger.debug("Transient error while inspecting page: %s", exc)
+                time.sleep(1.0)
+            return None, reason
+        finally:
+            try:
+                context.close()
+            except Exception:
+                pass
+
+
+def _extract_after_native_login(
+    tutorial_url: str,
+    profile_dir: Path,
+    channel: str,
+) -> tuple[str | None, str]:
+    """Read the saved session after a native browser login (headless, then brief visible read)."""
+    sub_url, reason = _read_url_with_playwright(
+        tutorial_url=tutorial_url,
+        profile_dir=profile_dir,
+        browser_channel=channel,
+        headless=True,
+        wait_seconds=8.0,
+        allow_post_login_redirect=False,
+        stop_on_block=True,
+    )
+    if sub_url:
+        return sub_url, ""
+
+    logger.info(
+        "Headless post-login read did not extract link (%s); trying brief visible read (10s).",
+        reason,
+    )
+    return _read_url_with_playwright(
+        tutorial_url=tutorial_url,
+        profile_dir=profile_dir,
+        browser_channel=channel,
+        headless=False,
+        wait_seconds=10.0,
+        allow_post_login_redirect=False,
+        stop_on_block=True,
+    )
+
+
 def setup_login_session(
     tutorial_url: str,
     profile_dir: Path,
     browser_channel: str = "auto",
     wait_seconds: int = 300,
 ) -> str | None:
-    """Open a visible isolated browser so the user can log in once manually.
+    """Open an isolated browser so the user can log in once manually.
 
-    Returns the extracted subscription URL when found, or ``None`` if timed out
-    or closed by the user.
+    Prefers launching the genuine unmodified Edge/Chrome executable directly (no
+    Playwright automation flags) so Cloudflare Turnstile / human verification works
+    normally, then reads the saved session with the matching Playwright channel once
+    the user closes the window. Falls back to Playwright visible polling only if no
+    native Edge/Chrome executable is found.
     """
     if not tutorial_url:
         raise ValueError("tutorial_url must be configured in config.json first.")
 
-    sync_playwright = _import_sync_playwright()
-
-    with sync_playwright() as p:
-        context = _launch_persistent_context(
-            p, profile_dir=profile_dir, headless=False, browser_channel=browser_channel
+    native = _find_native_browser(browser_channel)
+    if native is not None:
+        channel, exe = native
+        effective_profile_dir = _channel_profile_dir(profile_dir, channel)
+        _launch_native_browser_for_login(
+            exe=exe,
+            tutorial_url=tutorial_url,
+            profile_dir=effective_profile_dir,
+            wait_seconds=wait_seconds,
         )
-        try:
-            page = _get_or_create_page(context)
-            logger.info("Opening tutorial page for first-time login: %s", redact_url(tutorial_url))
-            page.goto(tutorial_url, wait_until="domcontentloaded", timeout=30_000)
-            notify(
-                "FlClash Auto-Update",
-                "请在弹出的浏览器窗口中登录并勾选“记住我”，完成后将自动提取订阅链接。",
+        sub_url, reason = _extract_after_native_login(
+            tutorial_url=tutorial_url,
+            profile_dir=effective_profile_dir,
+            channel=channel,
+        )
+        if sub_url:
+            logger.info(
+                "Successfully extracted subscription URL: %s", redact_url(sub_url)
             )
-            sub_url = _poll_for_subscription_url(
-                page,
-                tutorial_url=tutorial_url,
-                wait_seconds=wait_seconds,
-                allow_post_login_redirect=True,
+        else:
+            logger.warning(
+                "No subscription URL extracted after closing native browser (%s).",
+                reason,
             )
-            if sub_url:
-                logger.info(
-                    "Successfully extracted subscription URL: %s", redact_url(sub_url)
-                )
-            else:
-                logger.warning("No subscription URL extracted before timeout/close.")
-            return sub_url
-        finally:
-            try:
-                context.close()
-            except Exception:
-                pass
+        return sub_url
+
+    logger.info(
+        "No native Edge/Chrome found for channel '%s'; falling back to Playwright visible login.",
+        browser_channel,
+    )
+    notify(
+        "FlClash Auto-Update",
+        "请在弹出的浏览器窗口中登录并勾选“记住我”，完成后将自动提取订阅链接。",
+    )
+    sub_url, _reason = _read_url_with_playwright(
+        tutorial_url=tutorial_url,
+        profile_dir=profile_dir,
+        browser_channel=browser_channel,
+        headless=False,
+        wait_seconds=wait_seconds,
+        allow_post_login_redirect=True,
+    )
+    if sub_url:
+        logger.info(
+            "Successfully extracted subscription URL: %s", redact_url(sub_url)
+        )
+    else:
+        logger.warning("No subscription URL extracted before timeout/close.")
+    return sub_url
 
 
 def extract_subscription_url_via_browser(
@@ -354,86 +660,85 @@ def extract_subscription_url_via_browser(
     browser_channel: str = "auto",
     login_wait_seconds: int = 180,
 ) -> str:
-    """Extract the subscription URL using headless mode first, falling back to visible login.
+    """Extract the subscription URL using headless mode first, falling back to manual login.
+
+    When a native Edge/Chrome browser is available, both Step 1 (headless read) and
+    Step 2 (unmodified native login window) share the same channel and channel-scoped
+    profile directory so Windows cookie encryption contexts always match.
 
     Raises ``RuntimeError`` if no subscription URL can be obtained within the timeout.
     """
     if not tutorial_url:
         raise ValueError("tutorial_url must be configured in config.json first.")
 
-    sync_playwright = _import_sync_playwright()
+    native = _find_native_browser(browser_channel)
+    if native is not None:
+        channel, exe = native
+        effective_profile_dir = _channel_profile_dir(profile_dir, channel)
+        pw_channel = channel
+    else:
+        channel, exe = None, None
+        effective_profile_dir = profile_dir
+        pw_channel = browser_channel
 
     # Step 1: Try headless extraction using the persisted login session
-    headless_reason = "subscription link not found"
-    with sync_playwright() as p:
-        context = _launch_persistent_context(
-            p, profile_dir=profile_dir, headless=True, browser_channel=browser_channel
-        )
-        try:
-            page = _get_or_create_page(context)
-            logger.info("Trying headless browser extraction: %s", redact_url(tutorial_url))
-            try:
-                page.goto(tutorial_url, wait_until="domcontentloaded", timeout=30_000)
-            except Exception as exc:
-                headless_reason = f"navigation error: {exc}"
-                logger.warning("Headless navigation failed: %s", exc)
-            else:
-                # Allow short window for client-side scripts to render import buttons
-                headless_deadline = time.monotonic() + 8.0
-                while time.monotonic() < headless_deadline:
-                    sub_url = extract_sub_url_from_html_or_dom(page)
-                    if sub_url:
-                        logger.info(
-                            "Headless extraction succeeded: %s", redact_url(sub_url)
-                        )
-                        return sub_url
-                    blocked, reason = _is_login_or_challenge_page(page)
-                    if blocked:
-                        headless_reason = reason
-                        break
-                    time.sleep(1.0)
-        finally:
-            try:
-                context.close()
-            except Exception:
-                pass
+    sub_url, headless_reason = _read_url_with_playwright(
+        tutorial_url=tutorial_url,
+        profile_dir=effective_profile_dir,
+        browser_channel=pw_channel,
+        headless=True,
+        wait_seconds=8.0,
+        allow_post_login_redirect=False,
+        stop_on_block=True,
+    )
+    if sub_url:
+        logger.info("Headless extraction succeeded: %s", redact_url(sub_url))
+        return sub_url
 
-    # Step 2: Headless session expired or challenge detected -> prompt human login
+    # Step 2: Headless session expired or challenge detected -> Playwright is already closed.
     logger.warning(
-        "Headless extraction unavailable (%s). Opening visible browser for manual login.",
+        "Headless extraction unavailable (%s). Prompting user for manual login.",
         headless_reason,
     )
+
+    if exe is not None and channel is not None:
+        _launch_native_browser_for_login(
+            exe=exe,
+            tutorial_url=tutorial_url,
+            profile_dir=effective_profile_dir,
+            wait_seconds=login_wait_seconds,
+        )
+        sub_url, post_reason = _extract_after_native_login(
+            tutorial_url=tutorial_url,
+            profile_dir=effective_profile_dir,
+            channel=channel,
+        )
+        if sub_url:
+            logger.info(
+                "Browser fallback extraction succeeded: %s", redact_url(sub_url)
+            )
+            return sub_url
+        raise RuntimeError(
+            f"Unable to extract a subscription URL after native browser login ({post_reason})."
+        )
+
     notify(
         "FlClash Auto-Update 需要登录",
         "登录状态已失效或需要人工验证，请在弹出的浏览器窗口中登录。",
     )
-
-    with sync_playwright() as p:
-        context = _launch_persistent_context(
-            p, profile_dir=profile_dir, headless=False, browser_channel=browser_channel
+    sub_url, _reason = _read_url_with_playwright(
+        tutorial_url=tutorial_url,
+        profile_dir=effective_profile_dir,
+        browser_channel=pw_channel,
+        headless=False,
+        wait_seconds=login_wait_seconds,
+        allow_post_login_redirect=True,
+    )
+    if sub_url:
+        logger.info(
+            "Browser fallback extraction succeeded: %s", redact_url(sub_url)
         )
-        try:
-            page = _get_or_create_page(context)
-            try:
-                page.goto(tutorial_url, wait_until="domcontentloaded", timeout=30_000)
-            except Exception as exc:
-                logger.warning("Visible browser navigation warning: %s", exc)
-            sub_url = _poll_for_subscription_url(
-                page,
-                tutorial_url=tutorial_url,
-                wait_seconds=login_wait_seconds,
-                allow_post_login_redirect=True,
-            )
-            if sub_url:
-                logger.info(
-                    "Browser fallback extraction succeeded: %s", redact_url(sub_url)
-                )
-                return sub_url
-        finally:
-            try:
-                context.close()
-            except Exception:
-                pass
+        return sub_url
 
     raise RuntimeError(
         f"Timed out after {login_wait_seconds}s waiting for a subscription URL from "

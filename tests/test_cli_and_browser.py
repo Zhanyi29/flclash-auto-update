@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -12,7 +13,16 @@ from pathlib import Path
 from unittest import mock
 
 from flclash_auto_update import cli
-from flclash_auto_update.browser_auth import extract_sub_url_from_html_or_dom
+from flclash_auto_update.browser_auth import (
+    _channel_profile_dir,
+    _find_native_browser,
+    _launch_native_browser_for_login,
+    _poll_for_subscription_url,
+    _same_base_domain,
+    extract_sub_url_from_html_or_dom,
+    extract_subscription_url_via_browser,
+    setup_login_session,
+)
 from flclash_auto_update.config import AppConfig, load_state, save_state
 from flclash_auto_update.fetcher import FetchResult
 
@@ -106,6 +116,337 @@ class TestBrowserAuthExtraction(unittest.TestCase):
     def test_extract_returns_none_when_no_link_present(self) -> None:
         page = _FakePage(html_content="<html><body>Welcome</body></html>")
         self.assertIsNone(extract_sub_url_from_html_or_dom(page))
+
+
+class _FakeSyncPlaywright:
+    def __init__(self, pw_obj: object) -> None:
+        self._pw_obj = pw_obj
+
+    def __enter__(self) -> object:
+        return self._pw_obj
+
+    def __exit__(self, *_args: object) -> bool:
+        return False
+
+
+class _FakeContext:
+    def __init__(self, page: object, events: list[str], label: str) -> None:
+        self.pages = [page]
+        self._events = events
+        self._label = label
+
+    def close(self) -> None:
+        self._events.append(f"close:{self._label}")
+
+
+class _FakeNavPage(_FakePage):
+    def __init__(
+        self,
+        url: str = "https://panel.example.test/user/tutorial",
+        html_content: str = "",
+        locators: dict[str, list[str]] | None = None,
+    ) -> None:
+        super().__init__(locators=locators, html_content=html_content, url=url)
+        self.gotos: list[str] = []
+
+    def goto(self, url: str, **_kwargs: object) -> None:
+        self.gotos.append(url)
+
+
+class TestNativeBrowserAuth(unittest.TestCase):
+    def test_find_native_browser_channel_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            edge_exe = tmp_path / "msedge.exe"
+            chrome_exe = tmp_path / "chrome.exe"
+            edge_exe.write_bytes(b"edge")
+            chrome_exe.write_bytes(b"chrome")
+
+            def fake_candidates(channel: str) -> list[Path]:
+                return [edge_exe] if channel == "msedge" else [chrome_exe]
+
+            with mock.patch(
+                "flclash_auto_update.browser_auth._native_browser_candidates",
+                side_effect=fake_candidates,
+            ):
+                self.assertEqual(_find_native_browser("auto"), ("msedge", edge_exe))
+                self.assertEqual(_find_native_browser("chrome"), ("chrome", chrome_exe))
+                self.assertEqual(_find_native_browser("msedge"), ("msedge", edge_exe))
+                self.assertIsNone(_find_native_browser("chromium"))
+
+            # auto falls back to chrome when msedge is absent
+            with mock.patch(
+                "flclash_auto_update.browser_auth._native_browser_candidates",
+                side_effect=lambda ch: [chrome_exe] if ch == "chrome" else [],
+            ):
+                self.assertEqual(_find_native_browser("auto"), ("chrome", chrome_exe))
+                self.assertIsNone(_find_native_browser("msedge"))
+
+    def test_channel_profile_dir_isolation(self) -> None:
+        base = Path(r"C:\state\browser-profile")
+        self.assertEqual(_channel_profile_dir(base, "msedge"), base / "msedge")
+        self.assertEqual(_channel_profile_dir(base, "chrome"), base / "chrome")
+        self.assertNotEqual(
+            _channel_profile_dir(base, "msedge"),
+            _channel_profile_dir(base, "chrome"),
+        )
+        self.assertEqual(_channel_profile_dir(base, None), base)
+
+    def test_same_base_domain(self) -> None:
+        self.assertTrue(_same_base_domain("dash.example.test", "portal.example.test"))
+        self.assertTrue(_same_base_domain("example.test", "sub.example.test"))
+        self.assertFalse(_same_base_domain("evil.other.test", "portal.example.test"))
+        self.assertTrue(_same_base_domain("a.foo.com.cn", "b.foo.com.cn"))
+        self.assertFalse(_same_base_domain("a.foo.com.cn", "b.bar.com.cn"))
+        self.assertFalse(_same_base_domain("1.2.3.4", "1.2.3.5"))
+        self.assertTrue(_same_base_domain("1.2.3.4", "1.2.3.4"))
+
+    def test_launch_native_browser_for_login_args_and_wait(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_dir = Path(tmp) / "msedge"
+            exe = Path(tmp) / "msedge.exe"
+            exe.write_bytes(b"edge")
+            url = "https://panel.example.test/user/tutorial"
+            fake_proc = mock.Mock()
+            buf = io.StringIO()
+
+            with mock.patch(
+                "flclash_auto_update.browser_auth.subprocess.Popen",
+                return_value=fake_proc,
+            ) as m_popen, mock.patch(
+                "flclash_auto_update.browser_auth.notify"
+            ) as m_notify, mock.patch(
+                "flclash_auto_update.browser_auth.time.sleep"
+            ) as m_sleep, redirect_stdout(buf):
+                _launch_native_browser_for_login(exe, url, profile_dir, wait_seconds=120)
+
+            self.assertTrue(profile_dir.is_dir())
+            cmd = m_popen.call_args.args[0]
+            self.assertEqual(cmd[0], str(exe))
+            self.assertIn(f"--user-data-dir={profile_dir}", cmd)
+            self.assertIn("--no-proxy-server", cmd)
+            self.assertIn("--no-first-run", cmd)
+            self.assertIn("--no-default-browser-check", cmd)
+            self.assertEqual(cmd[-1], url)
+            for arg in cmd:
+                self.assertNotIn("enable-automation", arg.lower())
+                self.assertNotIn("remote-debugging", arg.lower())
+            fake_proc.wait.assert_called_once_with(timeout=120)
+            m_sleep.assert_called_once_with(1.5)
+            m_notify.assert_called_once()
+            self.assertIn("关闭该浏览器窗口", buf.getvalue())
+
+    def test_launch_native_browser_for_login_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_dir = Path(tmp) / "chrome"
+            exe = Path(tmp) / "chrome.exe"
+            exe.write_bytes(b"chrome")
+            fake_proc = mock.Mock()
+            fake_proc.wait.side_effect = subprocess.TimeoutExpired(cmd=str(exe), timeout=10)
+
+            with mock.patch(
+                "flclash_auto_update.browser_auth.subprocess.Popen",
+                return_value=fake_proc,
+            ), mock.patch("flclash_auto_update.browser_auth.notify"), redirect_stdout(io.StringIO()):
+                with self.assertRaises(RuntimeError) as ctx:
+                    _launch_native_browser_for_login(
+                        exe, "https://panel.example.test/user/tutorial", profile_dir, wait_seconds=10
+                    )
+            self.assertIn("Timed out", str(ctx.exception))
+
+    def test_setup_login_session_uses_native_browser_then_matching_channel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_dir = Path(tmp) / "browser-profile"
+            edge_exe = Path(tmp) / "msedge.exe"
+            edge_exe.write_bytes(b"edge")
+            url = "https://panel.example.test/user/tutorial"
+            sub_uri = "clash://install-config?url=https%3A%2F%2Fsub.example.test%2Flink%2Ftok1%3Fclash%3D1"
+            events: list[str] = []
+            launch_calls: list[dict[str, object]] = []
+
+            page = _FakeNavPage(url=url, locators={'a[href^="clash://" i]': [sub_uri]})
+
+            def fake_launch_ctx(_pw: object, **kwargs: object) -> _FakeContext:
+                launch_calls.append(kwargs)
+                events.append(f"pw:{kwargs['browser_channel']}:headless={kwargs['headless']}")
+                return _FakeContext(page, events, "setup-read")
+
+            def fake_native_login(
+                exe: Path, tutorial_url: str, profile_dir: Path, wait_seconds: int
+            ) -> None:
+                events.append(f"native:{exe.name}:{profile_dir.name}:{wait_seconds}")
+                self.assertEqual(tutorial_url, url)
+
+            with mock.patch(
+                "flclash_auto_update.browser_auth._find_native_browser",
+                return_value=("msedge", edge_exe),
+            ), mock.patch(
+                "flclash_auto_update.browser_auth._launch_native_browser_for_login",
+                side_effect=fake_native_login,
+            ), mock.patch(
+                "flclash_auto_update.browser_auth._import_sync_playwright",
+                return_value=lambda: _FakeSyncPlaywright(object()),
+            ), mock.patch(
+                "flclash_auto_update.browser_auth._launch_persistent_context",
+                side_effect=fake_launch_ctx,
+            ):
+                result = setup_login_session(
+                    tutorial_url=url,
+                    profile_dir=profile_dir,
+                    browser_channel="auto",
+                    wait_seconds=240,
+                )
+
+            self.assertEqual(result, "https://sub.example.test/link/tok1?clash=1")
+            self.assertEqual(
+                events,
+                [
+                    "native:msedge.exe:msedge:240",
+                    "pw:msedge:headless=True",
+                    "close:setup-read",
+                ],
+            )
+            self.assertEqual(launch_calls[0]["profile_dir"], profile_dir / "msedge")
+            self.assertEqual(launch_calls[0]["browser_channel"], "msedge")
+
+    def test_setup_login_session_retries_brief_visible_read_after_native_login(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_dir = Path(tmp) / "browser-profile"
+            chrome_exe = Path(tmp) / "chrome.exe"
+            chrome_exe.write_bytes(b"chrome")
+            url = "https://panel.example.test/user/tutorial"
+            sub_uri = "clash://install-config?url=https%3A%2F%2Fsub.example.test%2Flink%2Fvis1%3Fclash%3D1"
+            events: list[str] = []
+
+            blocked_page = _FakeNavPage(
+                url=url,
+                html_content="<html><body>cf-turnstile challenge</body></html>",
+            )
+            ok_page = _FakeNavPage(url=url, locators={'a[href^="clash://" i]': [sub_uri]})
+
+            def fake_launch_ctx(_pw: object, **kwargs: object) -> _FakeContext:
+                headless = bool(kwargs["headless"])
+                events.append(f"pw:{kwargs['browser_channel']}:headless={headless}")
+                return _FakeContext(blocked_page if headless else ok_page, events, f"h={headless}")
+
+            with mock.patch(
+                "flclash_auto_update.browser_auth._find_native_browser",
+                return_value=("chrome", chrome_exe),
+            ), mock.patch(
+                "flclash_auto_update.browser_auth._launch_native_browser_for_login",
+                side_effect=lambda **_kw: events.append("native"),
+            ), mock.patch(
+                "flclash_auto_update.browser_auth._import_sync_playwright",
+                return_value=lambda: _FakeSyncPlaywright(object()),
+            ), mock.patch(
+                "flclash_auto_update.browser_auth._launch_persistent_context",
+                side_effect=fake_launch_ctx,
+            ):
+                result = setup_login_session(url, profile_dir, browser_channel="chrome")
+
+            self.assertEqual(result, "https://sub.example.test/link/vis1?clash=1")
+            self.assertEqual(
+                events,
+                [
+                    "native",
+                    "pw:chrome:headless=True",
+                    "close:h=True",
+                    "pw:chrome:headless=False",
+                    "close:h=False",
+                ],
+            )
+
+    def test_extract_via_browser_closes_playwright_before_native_login_then_succeeds(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_dir = Path(tmp) / "browser-profile"
+            edge_exe = Path(tmp) / "msedge.exe"
+            edge_exe.write_bytes(b"edge")
+            url = "https://panel.example.test/user/tutorial"
+            sub_uri = "clash://install-config?url=https%3A%2F%2Fsub.example.test%2Flink%2Fnew2%3Fclash%3D1"
+            events: list[str] = []
+            seen_profile_dirs: list[Path] = []
+
+            expired_page = _FakeNavPage(
+                url="https://panel.example.test/auth/login",
+                html_content="<html><body>Please log in</body></html>",
+            )
+            fresh_page = _FakeNavPage(url=url, locators={'a[href^="clash://" i]': [sub_uri]})
+
+            attempt = {"n": 0}
+
+            def fake_launch_ctx(_pw: object, **kwargs: object) -> _FakeContext:
+                attempt["n"] += 1
+                seen_profile_dirs.append(kwargs["profile_dir"])
+                label = f"step{attempt['n']}"
+                events.append(f"pw:{label}:{kwargs['browser_channel']}:headless={kwargs['headless']}")
+                page = expired_page if attempt["n"] == 1 else fresh_page
+                return _FakeContext(page, events, label)
+
+            def fake_native_login(**kwargs: object) -> None:
+                events.append(f"native:{Path(kwargs['profile_dir']).name}")
+
+            with mock.patch(
+                "flclash_auto_update.browser_auth._find_native_browser",
+                return_value=("msedge", edge_exe),
+            ), mock.patch(
+                "flclash_auto_update.browser_auth._launch_native_browser_for_login",
+                side_effect=fake_native_login,
+            ), mock.patch(
+                "flclash_auto_update.browser_auth._import_sync_playwright",
+                return_value=lambda: _FakeSyncPlaywright(object()),
+            ), mock.patch(
+                "flclash_auto_update.browser_auth._launch_persistent_context",
+                side_effect=fake_launch_ctx,
+            ):
+                result = extract_subscription_url_via_browser(
+                    tutorial_url=url,
+                    profile_dir=profile_dir,
+                    browser_channel="auto",
+                    login_wait_seconds=120,
+                )
+
+            self.assertEqual(result, "https://sub.example.test/link/new2?clash=1")
+            self.assertEqual(
+                events,
+                [
+                    "pw:step1:msedge:headless=True",
+                    "close:step1",
+                    "native:msedge",
+                    "pw:step2:msedge:headless=True",
+                    "close:step2",
+                ],
+            )
+            self.assertEqual(seen_profile_dirs, [profile_dir / "msedge", profile_dir / "msedge"])
+
+    def test_poll_post_login_redirect_accepts_same_base_domain_subdomain(self) -> None:
+        tutorial_url = "https://portal.example.test/user/tutorial?os=Windows&client=Flclash"
+        sub_uri = "clash://install-config?url=https%3A%2F%2Fsub.example.test%2Flink%2Fok%3Fclash%3D1"
+
+        class _RedirectingPage(_FakePage):
+            def __init__(self) -> None:
+                super().__init__(url="https://login.example.test/auth/login")
+                self._tick = 0
+                self.gotos: list[str] = []
+
+            def content(self) -> str:
+                self._tick += 1
+                if self._tick == 2:
+                    self.url = "https://dash.example.test/user"
+                return self._html
+
+            def goto(self, url: str, **_kwargs: object) -> None:
+                self.gotos.append(url)
+                self.url = url
+                self._locators = {'a[href^="clash://" i]': [sub_uri]}
+
+        page = _RedirectingPage()
+        with mock.patch("flclash_auto_update.browser_auth.time.sleep"):
+            result = _poll_for_subscription_url(page, tutorial_url, wait_seconds=10)
+
+        self.assertEqual(result, "https://sub.example.test/link/ok?clash=1")
+        self.assertEqual(page.gotos, [tutorial_url])
 
 
 class TestCliWorkflows(unittest.TestCase):

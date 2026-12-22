@@ -116,9 +116,11 @@ Copy-Item config.example.json config.json
 
 双击运行 `scripts\首次登录绑定.bat`（或执行 `python -m flclash_auto_update --setup-login --verbose`）：
 
-- 会弹出一个独立的浏览器窗口打开 `tutorial_url`；
-- 请手动登录（**务必勾选“记住我”**）并停留在 FlClash 教程页；
-- 脚本检测到订阅链接后会自动提取并保存到 `state.json`，然后关闭窗口。
+- 会启动本机**未修改的原版 Microsoft Edge / Google Chrome**（使用独立隔离的 `--user-data-dir` 目录，不带任何自动化标记）打开 `tutorial_url`，确保 Cloudflare Turnstile 等人工验证可以正常通过；
+- 请手动登录（**务必勾选“记住我”**），完成人机验证并确认已进入 FlClash 教程页；
+- **关闭该浏览器窗口**后，脚本会自动使用匹配的浏览器内核读取已保存的登录态并提取订阅链接写入 `state.json`。
+
+> 当后续登录态过期或再次触发人机验证时，Tier 2 兜底也会同样弹出原版 Edge/Chrome 窗口，登录并关闭窗口即可自动继续更新。
 
 ### 5. 手动测试一键更新
 
