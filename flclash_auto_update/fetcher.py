@@ -19,7 +19,10 @@ from .config import redact_url
 logger = logging.getLogger("flclash_auto_update")
 
 _SUPPORTED_SCHEMES = {"clash", "flclash", "clashmeta"}
-_NOTICE_PATTERN = re.compile(r"过期|到期|剩余流量|重置|套餐|官网")
+_NOTICE_PATTERN = re.compile(
+    r"过期|到期|剩余流量|重置|套餐|官网|^\s*(?:expire|traffic|sync)\s*:",
+    re.IGNORECASE,
+)
 
 
 @dataclass

@@ -117,6 +117,19 @@ class TestFetcher(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "minimum 3 required"):
                 fetch_and_validate_profile("https://sub.example.test/link/demo")
 
+    def test_fetch_rejects_english_metadata_only_notice_nodes(self) -> None:
+        proxies = [
+            "Expire: 2027-01-01",
+            "Traffic: 0GB | 100GB",
+            "Sync: 2026-12-22 12:00:00",
+        ]
+        with mock.patch(
+            "flclash_auto_update.fetcher._http_get",
+            return_value=_fake_response(_make_yaml(proxies)),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "minimum 3 required"):
+                fetch_and_validate_profile("https://sub.example.test/link/demo")
+
     def test_fetch_rejects_non_200_and_invalid_yaml(self) -> None:
         with mock.patch(
             "flclash_auto_update.fetcher._http_get",
