@@ -14,10 +14,13 @@ from unittest import mock
 
 from flclash_auto_update import cli
 from flclash_auto_update.browser_auth import (
+    _COPY_BUTTON_SELECTOR,
     _channel_profile_dir,
+    _extract_sub_url_by_clicking_copy_button,
     _find_native_browser,
     _launch_native_browser_for_login,
     _poll_for_subscription_url,
+    _read_url_with_playwright,
     _same_base_domain,
     extract_sub_url_from_html_or_dom,
     extract_subscription_url_via_browser,
@@ -116,6 +119,284 @@ class TestBrowserAuthExtraction(unittest.TestCase):
     def test_extract_returns_none_when_no_link_present(self) -> None:
         page = _FakePage(html_content="<html><body>Welcome</body></html>")
         self.assertIsNone(extract_sub_url_from_html_or_dom(page))
+
+
+class _FakeButtonItem:
+    def __init__(
+        self,
+        text: str,
+        visible: bool = True,
+        on_click: object | None = None,
+    ) -> None:
+        self._text = text
+        self._visible = visible
+        self._on_click = on_click
+        self.click_count = 0
+
+    def is_visible(self) -> bool:
+        return self._visible
+
+    def inner_text(self) -> str:
+        return self._text
+
+    def get_attribute(self, _attr: str) -> str:
+        return ""
+
+    def click(self, timeout: int = 3000) -> None:
+        _ = timeout
+        self.click_count += 1
+        if callable(self._on_click):
+            self._on_click()
+
+
+class _FakeButtonLocator:
+    def __init__(self, items: list[_FakeButtonItem]) -> None:
+        self._items = items
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def nth(self, idx: int) -> _FakeButtonItem:
+        return self._items[idx]
+
+
+class _FakeClipboardPage(_FakePage):
+    def __init__(
+        self,
+        buttons: list[_FakeButtonItem] | None = None,
+        html_content: str = "",
+        url: str = "https://panel.example.test/user/tutorial",
+        locators: dict[str, list[str]] | None = None,
+        captured_sequence: list[str] | None = None,
+    ) -> None:
+        super().__init__(locators=locators, html_content=html_content, url=url)
+        self._buttons = buttons or []
+        self._captured_sequence = list(captured_sequence or [])
+        self.captured_text = ""
+        self.init_scripts: list[str] = []
+        self.events: list[str] = []
+
+    def add_init_script(self, script: str) -> None:
+        self.init_scripts.append(script)
+        self.events.append("add_init_script")
+
+    def goto(self, url: str, **_kwargs: object) -> None:
+        self.url = url
+        self.events.append("goto")
+
+    def locator(self, selector: str) -> object:
+        if selector == _COPY_BUTTON_SELECTOR:
+            return _FakeButtonLocator(self._buttons)
+        return super().locator(selector)
+
+    def evaluate(self, _expr: str) -> str:
+        if self._captured_sequence:
+            val = self._captured_sequence.pop(0)
+            if val:
+                self.captured_text = val
+            return val
+        return self.captured_text
+
+
+class TestClickToCopyExtraction(unittest.TestCase):
+    def test_sync_clipboard_capture_direct_url_and_button_priority(self) -> None:
+        sub_url = "https://sub.example.test/link/tok123?clash=1"
+        import_btn = _FakeButtonItem("一键导入 Clash 配置")
+        hidden_copy_btn = _FakeButtonItem("复制 Clash 订阅链接", visible=False)
+        page: _FakeClipboardPage
+
+        def on_copy() -> None:
+            page.captured_text = sub_url
+
+        copy_btn = _FakeButtonItem("复制 Clash 订阅链接", visible=True, on_click=on_copy)
+        page = _FakeClipboardPage(buttons=[import_btn, hidden_copy_btn, copy_btn])
+
+        result = _extract_sub_url_by_clicking_copy_button(page, timeout_seconds=1.0)
+        self.assertEqual(result, sub_url)
+        self.assertEqual(import_btn.click_count, 0)
+        self.assertEqual(hidden_copy_btn.click_count, 0)
+        self.assertEqual(copy_btn.click_count, 1)
+
+    def test_sync_clipboard_capture_unwraps_clash_uri(self) -> None:
+        uri = "clash://install-config?url=https%3A%2F%2Fsub.example.test%2Flink%2Fwrap1%3Fclash%3D1"
+        page: _FakeClipboardPage
+
+        def on_copy() -> None:
+            page.captured_text = uri
+
+        copy_btn = _FakeButtonItem("复制Clash订阅链接", on_click=on_copy)
+        page = _FakeClipboardPage(buttons=[copy_btn])
+
+        self.assertEqual(
+            _extract_sub_url_by_clicking_copy_button(page, timeout_seconds=1.0),
+            "https://sub.example.test/link/wrap1?clash=1",
+        )
+
+    def test_async_ajax_delay_polls_until_captured(self) -> None:
+        sub_url = "https://sub.example.test/link/async9?clash=1"
+        copy_btn = _FakeButtonItem("复制 Clash 订阅链接")
+        # 1st eval (pre-check): ""; 2nd & 3rd eval (after click): ""; 4th eval: URL arrives
+        page = _FakeClipboardPage(
+            buttons=[copy_btn],
+            captured_sequence=["", "", "", sub_url],
+        )
+
+        with mock.patch("flclash_auto_update.browser_auth.time.sleep") as m_sleep:
+            result = _extract_sub_url_by_clicking_copy_button(page, timeout_seconds=5.0)
+
+        self.assertEqual(result, sub_url)
+        self.assertEqual(copy_btn.click_count, 1)
+        self.assertGreaterEqual(m_sleep.call_count, 2)
+
+    def test_click_dom_update_fallback(self) -> None:
+        sub_url = "https://sub.example.test/link/domup?clash=1"
+        page: _FakeClipboardPage
+
+        def on_copy() -> None:
+            page._html = f'<a href="clash://install-config?url=https%3A%2F%2Fsub.example.test%2Flink%2Fdomup%3Fclash%3D1">open</a>'
+
+        copy_btn = _FakeButtonItem("Copy Clash Subscription", on_click=on_copy)
+        page = _FakeClipboardPage(buttons=[copy_btn])
+
+        self.assertEqual(
+            _extract_sub_url_by_clicking_copy_button(page, timeout_seconds=1.0),
+            sub_url,
+        )
+
+    def test_returns_none_when_copy_button_missing(self) -> None:
+        import_btn = _FakeButtonItem("一键导入 Clash 配置")
+        page = _FakeClipboardPage(buttons=[import_btn])
+
+        self.assertIsNone(
+            _extract_sub_url_by_clicking_copy_button(page, timeout_seconds=1.0)
+        )
+        self.assertEqual(import_btn.click_count, 0)
+
+    def test_returns_none_when_captured_text_is_not_url(self) -> None:
+        page: _FakeClipboardPage
+
+        def on_copy() -> None:
+            page.captured_text = "已复制到剪贴板"
+
+        copy_btn = _FakeButtonItem("复制订阅链接", on_click=on_copy)
+        page = _FakeClipboardPage(buttons=[copy_btn])
+
+        with mock.patch("flclash_auto_update.browser_auth.time.sleep"):
+            self.assertIsNone(
+                _extract_sub_url_by_clicking_copy_button(page, timeout_seconds=0.5)
+            )
+        self.assertEqual(copy_btn.click_count, 1)
+
+    def test_read_url_installs_hook_before_goto_and_clicks_copy(self) -> None:
+        sub_url = "https://sub.example.test/link/viahook?clash=1"
+        page: _FakeClipboardPage
+
+        def on_copy() -> None:
+            page.captured_text = sub_url
+
+        copy_btn = _FakeButtonItem("复制 Clash 订阅链接", on_click=on_copy)
+        page = _FakeClipboardPage(buttons=[copy_btn])
+        events: list[str] = []
+
+        with mock.patch(
+            "flclash_auto_update.browser_auth._import_sync_playwright",
+            return_value=lambda: _FakeSyncPlaywright(object()),
+        ), mock.patch(
+            "flclash_auto_update.browser_auth._launch_persistent_context",
+            return_value=_FakeContext(page, events, "hook-test"),
+        ), mock.patch("flclash_auto_update.browser_auth.time.sleep"):
+            result, reason = _read_url_with_playwright(
+                tutorial_url="https://panel.example.test/user/tutorial",
+                profile_dir=Path(tempfile.gettempdir()) / "fake-profile",
+                browser_channel="msedge",
+                headless=True,
+                wait_seconds=5.0,
+            )
+
+        self.assertEqual(result, sub_url)
+        self.assertEqual(reason, "")
+        self.assertEqual(page.events[:2], ["add_init_script", "goto"])
+        self.assertEqual(len(page.init_scripts), 1)
+        self.assertIn("navigator.clipboard", page.init_scripts[0])
+        self.assertIn("writeText", page.init_scripts[0])
+        self.assertIn("execCommand", page.init_scripts[0])
+        self.assertEqual(copy_btn.click_count, 1)
+
+    def test_read_url_skips_click_when_passive_dom_succeeds(self) -> None:
+        uri = "clash://install-config?url=https%3A%2F%2Fsub.example.test%2Flink%2Fpassive%3Fclash%3D1"
+        copy_btn = _FakeButtonItem("复制 Clash 订阅链接")
+        page = _FakeClipboardPage(
+            buttons=[copy_btn],
+            locators={'a[href^="clash://" i]': [uri]},
+        )
+        events: list[str] = []
+
+        with mock.patch(
+            "flclash_auto_update.browser_auth._import_sync_playwright",
+            return_value=lambda: _FakeSyncPlaywright(object()),
+        ), mock.patch(
+            "flclash_auto_update.browser_auth._launch_persistent_context",
+            return_value=_FakeContext(page, events, "passive-test"),
+        ):
+            result, reason = _read_url_with_playwright(
+                tutorial_url="https://panel.example.test/user/tutorial",
+                profile_dir=Path(tempfile.gettempdir()) / "fake-profile",
+                browser_channel="msedge",
+                headless=True,
+                wait_seconds=5.0,
+            )
+
+        self.assertEqual(result, "https://sub.example.test/link/passive?clash=1")
+        self.assertEqual(reason, "")
+        self.assertEqual(copy_btn.click_count, 0)
+
+    def test_read_url_does_not_click_on_challenge_page(self) -> None:
+        copy_btn = _FakeButtonItem("复制 Clash 订阅链接")
+        page = _FakeClipboardPage(
+            buttons=[copy_btn],
+            html_content="<html><body>cf-turnstile verify you are human</body></html>",
+        )
+        events: list[str] = []
+
+        with mock.patch(
+            "flclash_auto_update.browser_auth._import_sync_playwright",
+            return_value=lambda: _FakeSyncPlaywright(object()),
+        ), mock.patch(
+            "flclash_auto_update.browser_auth._launch_persistent_context",
+            return_value=_FakeContext(page, events, "challenge-test"),
+        ):
+            result, reason = _read_url_with_playwright(
+                tutorial_url="https://panel.example.test/user/tutorial",
+                profile_dir=Path(tempfile.gettempdir()) / "fake-profile",
+                browser_channel="msedge",
+                headless=True,
+                wait_seconds=5.0,
+                stop_on_block=True,
+            )
+
+        self.assertIsNone(result)
+        self.assertIn("human verification", reason)
+        self.assertEqual(copy_btn.click_count, 0)
+
+    def test_poll_for_subscription_url_clicks_copy_button(self) -> None:
+        sub_url = "https://sub.example.test/link/pollcap?clash=1"
+        page: _FakeClipboardPage
+
+        def on_copy() -> None:
+            page.captured_text = sub_url
+
+        copy_btn = _FakeButtonItem("复制 Clash 订阅链接", on_click=on_copy)
+        page = _FakeClipboardPage(buttons=[copy_btn])
+
+        with mock.patch("flclash_auto_update.browser_auth.time.sleep"):
+            result = _poll_for_subscription_url(
+                page,
+                "https://panel.example.test/user/tutorial",
+                wait_seconds=10,
+            )
+
+        self.assertEqual(result, sub_url)
+        self.assertEqual(copy_btn.click_count, 1)
 
 
 class _FakeSyncPlaywright:

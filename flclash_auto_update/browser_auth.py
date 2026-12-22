@@ -49,6 +49,221 @@ _CHALLENGE_MARKERS = (
     "recaptcha/api",
 )
 
+_COPY_BUTTON_SELECTOR = 'button, a, [role="button"], .btn, [onclick]'
+_COPY_BUTTON_PATTERNS = (
+    re.compile(r"复制\s*clash\s*订阅(?:链接|地址)", re.IGNORECASE),
+    re.compile(r"复制\s*订阅(?:链接|地址)", re.IGNORECASE),
+    re.compile(r"复制\s*clash", re.IGNORECASE),
+    re.compile(r"copy\s*clash(?:\s*(?:subscription|link|url))?", re.IGNORECASE),
+    re.compile(r"copy\s*subscription(?:\s*(?:link|url))?", re.IGNORECASE),
+)
+_EXCLUDED_COPY_LABEL_RE = re.compile(r"一键导入|import", re.IGNORECASE)
+
+_CLIPBOARD_CAPTURE_INIT_SCRIPT = """
+(() => {
+  if (window.__flclash_clipboard_hook_installed) return;
+  window.__flclash_clipboard_hook_installed = true;
+  window.__flclash_captured_text = "";
+  const record = (text) => {
+    if (typeof text === "string" && text.trim()) {
+      window.__flclash_captured_text = text.trim();
+    }
+  };
+  const wrapWriteText = (target) => {
+    if (!target || typeof target.writeText !== "function") return;
+    const orig = target.writeText;
+    if (orig.__flclash_wrapped) return;
+    const wrapped = function(text) {
+      try { record(String(text ?? "")); } catch (_e) {}
+      return orig.call(this, text);
+    };
+    wrapped.__flclash_wrapped = true;
+    try {
+      Object.defineProperty(target, "writeText", {
+        configurable: true,
+        writable: true,
+        value: wrapped,
+      });
+    } catch (_e) {
+      try { target.writeText = wrapped; } catch (_e2) {}
+    }
+  };
+  if (typeof Clipboard !== "undefined" && Clipboard.prototype) {
+    wrapWriteText(Clipboard.prototype);
+  }
+  try {
+    if (navigator.clipboard) {
+      wrapWriteText(navigator.clipboard);
+    }
+  } catch (_e) {}
+  const origExecCommand = document.execCommand;
+  if (typeof origExecCommand === "function") {
+    document.execCommand = function(commandId, showUI, value) {
+      if (String(commandId || "").toLowerCase() === "copy") {
+        try {
+          let captured = "";
+          const sel = window.getSelection ? window.getSelection() : null;
+          if (sel) {
+            captured = String(sel.toString() || "");
+          }
+          const active = document.activeElement;
+          if (!captured && active && typeof active.value === "string") {
+            captured = active.value;
+          }
+          if (!captured && active && typeof active.textContent === "string") {
+            captured = active.textContent;
+          }
+          record(captured);
+        } catch (_e) {}
+      }
+      return origExecCommand.apply(this, arguments);
+    };
+  }
+  document.addEventListener("copy", (event) => {
+    try {
+      const cd = event.clipboardData;
+      if (!cd) return;
+      const existing = typeof cd.getData === "function" ? cd.getData("text/plain") : "";
+      if (existing) record(existing);
+      if (typeof cd.setData === "function" && !cd.setData.__flclash_wrapped) {
+        const origSetData = cd.setData;
+        const wrappedSetData = function(type, data) {
+          try {
+            if (!type || String(type).toLowerCase().includes("text")) {
+              record(String(data ?? ""));
+            }
+          } catch (_e) {}
+          return origSetData.apply(this, arguments);
+        };
+        wrappedSetData.__flclash_wrapped = true;
+        try { cd.setData = wrappedSetData; } catch (_e) {}
+      }
+    } catch (_e) {}
+  }, true);
+})();
+"""
+
+
+def _extract_url_from_text(raw_text: str) -> str | None:
+    """Normalize a direct URL, deep-link URI, or text snippet containing one."""
+    if not raw_text:
+        return None
+    direct = _normalize_extracted_url(raw_text)
+    if direct:
+        return direct
+    unescaped = html.unescape(raw_text).strip()
+    for regex in (_INSTALL_CONFIG_RE, _DIRECT_LINK_RE):
+        match = regex.search(unescaped)
+        if match:
+            normalized = _normalize_extracted_url(match.group(0))
+            if normalized:
+                return normalized
+    return None
+
+
+def _install_clipboard_capture_hook(page: Any) -> None:
+    """Install passive clipboard/execCommand capture hooks before page navigation."""
+    add_init_script = getattr(page, "add_init_script", None)
+    if not callable(add_init_script):
+        return
+    try:
+        add_init_script(_CLIPBOARD_CAPTURE_INIT_SCRIPT)
+    except Exception as exc:
+        logger.debug("Unable to install clipboard capture init script: %s", exc)
+
+
+def _read_captured_clipboard_url(page: Any) -> str | None:
+    """Return a normalized subscription URL from ``window.__flclash_captured_text`` if any."""
+    evaluate = getattr(page, "evaluate", None)
+    if not callable(evaluate):
+        return None
+    try:
+        captured = evaluate("() => window.__flclash_captured_text || ''")
+    except Exception:
+        return None
+    if not isinstance(captured, str) or not captured.strip():
+        return None
+    return _extract_url_from_text(captured)
+
+
+def _find_copy_button_locator(page: Any) -> Any | None:
+    """Locate the highest-priority visible Clash copy-subscription button or link."""
+    try:
+        locator = page.locator(_COPY_BUTTON_SELECTOR)
+        count = locator.count()
+    except Exception:
+        return None
+
+    candidates: list[tuple[int, int, Any]] = []
+    for idx in range(count):
+        item = locator.nth(idx)
+        try:
+            is_visible = getattr(item, "is_visible", None)
+            if callable(is_visible) and not is_visible():
+                continue
+            text = ""
+            inner_text = getattr(item, "inner_text", None)
+            if callable(inner_text):
+                text = inner_text() or ""
+            else:
+                text_content = getattr(item, "text_content", None)
+                if callable(text_content):
+                    text = text_content() or ""
+        except Exception:
+            continue
+
+        normalized_text = " ".join(text.split())
+        if not normalized_text or len(normalized_text) > 80:
+            continue
+        if _EXCLUDED_COPY_LABEL_RE.search(normalized_text):
+            continue
+
+        for priority, pattern in enumerate(_COPY_BUTTON_PATTERNS):
+            if pattern.search(normalized_text):
+                candidates.append((priority, idx, item))
+                break
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda entry: (entry[0], entry[1]))
+    return candidates[0][2]
+
+
+def _extract_sub_url_by_clicking_copy_button(
+    page: Any,
+    timeout_seconds: float = 5.0,
+    button: Any | None = None,
+) -> str | None:
+    """Click a visible Clash copy-subscription button and wait for a captured or DOM URL."""
+    already_captured = _read_captured_clipboard_url(page)
+    if already_captured:
+        return already_captured
+
+    target = button if button is not None else _find_copy_button_locator(page)
+    if target is None:
+        return None
+
+    try:
+        logger.debug("Clicking Clash copy-subscription button to capture link.")
+        target.click(timeout=3_000)
+    except Exception as exc:
+        logger.debug("Failed to click copy-subscription button: %s", exc)
+        return None
+
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+    while True:
+        captured_url = _read_captured_clipboard_url(page)
+        if captured_url:
+            return captured_url
+        dom_url = extract_sub_url_from_html_or_dom(page)
+        if dom_url:
+            return dom_url
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+
+    return None
+
 
 def _normalize_extracted_url(raw_candidate: str) -> str | None:
     """Decode HTML entities and extract an HTTP(S) subscription URL from a candidate."""
@@ -426,6 +641,7 @@ def _poll_for_subscription_url(
 
     saw_login_page = False
     redirected_after_login = False
+    clicked_copy_urls: set[str] = set()
 
     while time.monotonic() < deadline:
         try:
@@ -433,13 +649,29 @@ def _poll_for_subscription_url(
             if sub_url:
                 return sub_url
 
-            if allow_post_login_redirect and not redirected_after_login:
-                blocked, reason = _is_login_or_challenge_page(page)
-                if blocked:
-                    if "login" in reason:
-                        saw_login_page = True
-                elif saw_login_page:
-                    cur = urlparse(page.url or "")
+            captured_url = _read_captured_clipboard_url(page)
+            if captured_url:
+                return captured_url
+
+            blocked, reason = _is_login_or_challenge_page(page)
+            if blocked:
+                if allow_post_login_redirect and "login" in reason:
+                    saw_login_page = True
+            else:
+                cur_url = str(getattr(page, "url", "") or "")
+                if cur_url not in clicked_copy_urls:
+                    copy_btn = _find_copy_button_locator(page)
+                    if copy_btn is not None:
+                        clicked_copy_urls.add(cur_url)
+                        remaining = max(0.5, min(5.0, deadline - time.monotonic()))
+                        sub_url = _extract_sub_url_by_clicking_copy_button(
+                            page, timeout_seconds=remaining, button=copy_btn
+                        )
+                        if sub_url:
+                            return sub_url
+
+                if allow_post_login_redirect and not redirected_after_login and saw_login_page:
+                    cur = urlparse(cur_url)
                     cur_host = (cur.hostname or cur.netloc).lower()
                     if (
                         _same_base_domain(cur_host, tutorial_host)
@@ -505,6 +737,7 @@ def _read_url_with_playwright(
         )
         try:
             page = _get_or_create_page(context)
+            _install_clipboard_capture_hook(page)
             mode_label = "headless" if headless else "visible"
             logger.info(
                 "Trying %s browser extraction (channel=%s): %s",
@@ -531,15 +764,29 @@ def _read_url_with_playwright(
                 return None, "timed out or window closed"
 
             deadline = time.monotonic() + max(1.0, wait_seconds)
+            clicked_copy = False
             while time.monotonic() < deadline:
                 try:
                     sub_url = extract_sub_url_from_html_or_dom(page)
                     if sub_url:
                         return sub_url, ""
+                    captured_url = _read_captured_clipboard_url(page)
+                    if captured_url:
+                        return captured_url, ""
                     if stop_on_block:
                         blocked, block_reason = _is_login_or_challenge_page(page)
                         if blocked:
                             return None, block_reason
+                    if not clicked_copy:
+                        copy_btn = _find_copy_button_locator(page)
+                        if copy_btn is not None:
+                            clicked_copy = True
+                            remaining = max(0.5, min(5.0, deadline - time.monotonic()))
+                            sub_url = _extract_sub_url_by_clicking_copy_button(
+                                page, timeout_seconds=remaining, button=copy_btn
+                            )
+                            if sub_url:
+                                return sub_url, ""
                 except Exception as exc:
                     if _is_closed_error(exc):
                         return None, "browser window closed"
