@@ -523,7 +523,10 @@ class TestNativeBrowserAuth(unittest.TestCase):
             exe = Path(tmp) / "chrome.exe"
             exe.write_bytes(b"chrome")
             fake_proc = mock.Mock()
-            fake_proc.wait.side_effect = subprocess.TimeoutExpired(cmd=str(exe), timeout=10)
+            fake_proc.wait.side_effect = [
+                subprocess.TimeoutExpired(cmd=str(exe), timeout=10),
+                0,
+            ]
 
             with mock.patch(
                 "flclash_auto_update.browser_auth.subprocess.Popen",
@@ -534,6 +537,48 @@ class TestNativeBrowserAuth(unittest.TestCase):
                         exe, "https://panel.example.test/user/tutorial", profile_dir, wait_seconds=10
                     )
             self.assertIn("Timed out", str(ctx.exception))
+            fake_proc.terminate.assert_called_once_with()
+            fake_proc.kill.assert_not_called()
+
+    def test_launch_native_browser_for_login_timeout_kills_if_terminate_hangs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_dir = Path(tmp) / "chrome"
+            exe = Path(tmp) / "chrome.exe"
+            exe.write_bytes(b"chrome")
+            fake_proc = mock.Mock()
+            fake_proc.wait.side_effect = [
+                subprocess.TimeoutExpired(cmd=str(exe), timeout=10),
+                subprocess.TimeoutExpired(cmd=str(exe), timeout=5),
+                -9,
+            ]
+
+            with mock.patch(
+                "flclash_auto_update.browser_auth.subprocess.Popen",
+                return_value=fake_proc,
+            ), mock.patch("flclash_auto_update.browser_auth.notify"), redirect_stdout(io.StringIO()):
+                with self.assertRaises(RuntimeError):
+                    _launch_native_browser_for_login(
+                        exe, "https://panel.example.test/user/tutorial", profile_dir, wait_seconds=10
+                    )
+            fake_proc.terminate.assert_called_once_with()
+            fake_proc.kill.assert_called_once_with()
+
+    def test_launch_native_browser_for_login_rejects_non_http_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_dir = Path(tmp) / "chrome"
+            exe = Path(tmp) / "chrome.exe"
+            exe.write_bytes(b"chrome")
+            with mock.patch("flclash_auto_update.browser_auth.subprocess.Popen") as m_popen:
+                for bad_url in (
+                    "--remote-debugging-port=9222",
+                    "file:///C:/Windows/System32/calc.exe",
+                    "javascript:alert(1)",
+                    "https://",
+                    "",
+                ):
+                    with self.assertRaises(ValueError, msg=bad_url):
+                        _launch_native_browser_for_login(exe, bad_url, profile_dir, wait_seconds=10)
+            m_popen.assert_not_called()
 
     def test_setup_login_session_uses_native_browser_then_matching_channel(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -932,6 +977,43 @@ class TestCliWorkflows(unittest.TestCase):
                 rc2 = cli.run_check_only(cfg, self._null_logger())
             self.assertEqual(rc2, 1)
             self.assertIn("skipped", buf2.getvalue())
+
+    def test_auto_run_false_warns_in_check_only_launch_and_update(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._make_cfg(Path(tmp))
+            logger = self._null_logger()
+            prefs_path = cfg.flclash_data_dir / "shared_preferences.json"
+            prefs_path.write_text(
+                '{"flutter.config": {"appSettingProps": {"autoRun": false}}}',
+                encoding="utf-8",
+            )
+
+            buf = io.StringIO()
+            with mock.patch("flclash_auto_update.cli.is_flclash_running", return_value=True), mock.patch(
+                "flclash_auto_update.cli.get_system_proxy_enabled", return_value=True
+            ), mock.patch(
+                "flclash_auto_update.cli.check_proxy_health", return_value=True
+            ), self.assertLogs("test_flclash_cli", level="WARNING") as cm_check, redirect_stdout(buf):
+                rc = cli.run_check_only(cfg, logger)
+            self.assertEqual(rc, 0)
+            self.assertIn("工具 → 应用程序 → 自动运行", buf.getvalue())
+            self.assertTrue(any("autoRun" in msg for msg in cm_check.output))
+
+            with mock.patch("flclash_auto_update.cli.is_flclash_running", return_value=True), mock.patch(
+                "flclash_auto_update.cli.check_proxy_health", return_value=True
+            ), mock.patch(
+                "flclash_auto_update.cli.launch_flclash_only", return_value=123
+            ), self.assertLogs("test_flclash_cli", level="WARNING") as cm_launch:
+                rc_launch = cli.run_launch(cfg, logger)
+            self.assertEqual(rc_launch, 0)
+            self.assertTrue(any("autoRun" in msg for msg in cm_launch.output))
+
+            with mock.patch("flclash_auto_update.cli.is_flclash_running", return_value=False), self.assertLogs(
+                "test_flclash_cli", level="WARNING"
+            ) as cm_upd:
+                rc_upd = cli._run_update_locked(cfg, force=False, logger=logger)
+            self.assertEqual(rc_upd, 0)
+            self.assertTrue(any("autoRun" in msg for msg in cm_upd.output))
 
     def test_cli_help_flag(self) -> None:
         buf = io.StringIO()

@@ -22,6 +22,7 @@ from .config import (
     load_config,
     load_state,
     read_current_profile_url,
+    read_flclash_auto_run,
     redact_url,
     save_state,
 )
@@ -116,6 +117,24 @@ def _stamp_self_restart(state_dir: Path) -> None:
     state = load_state(state_dir)
     state["last_self_restart_ts"] = time.time()
     save_state(state_dir, state)
+
+
+def _warn_if_auto_run_disabled(
+    cfg: AppConfig, logger: logging.Logger, print_output: bool = False
+) -> bool | None:
+    auto_run = read_flclash_auto_run(cfg.flclash_data_dir)
+    if auto_run is False:
+        msg = (
+            "检测到 FlClash 未开启「工具 → 应用程序 → 自动运行」，"
+            "自动重启后代理可能不会自动开启。"
+        )
+        logger.warning(
+            "FlClash appSettingProps.autoRun is false; remind user to enable "
+            "「工具 → 应用程序 → 自动运行」 so restarts activate the proxy automatically."
+        )
+        if print_output:
+            print(f"[WARN] {msg}")
+    return auto_run
 
 
 def _is_example_tutorial_url(url: str) -> bool:
@@ -328,6 +347,7 @@ def run_create_shortcut(
 
 def run_launch(cfg: AppConfig, logger: logging.Logger) -> int:
     """Mode A launcher: update (if needed/outside cooldown) then launch FlClash; offline-safe."""
+    _warn_if_auto_run_disabled(cfg, logger)
     if is_flclash_running():
         healthy = check_proxy_health(
             mixed_port=cfg.mixed_port,
@@ -359,9 +379,8 @@ def run_launch(cfg: AppConfig, logger: logging.Logger) -> int:
         _stamp_self_restart(cfg.state_dir)
         return 0 if launch_flclash_only(cfg.flclash_exe) is not None else 1
 
-    lock_path = cfg.state_dir / "updater.lock"
     try:
-        lock = SingleInstanceLock(lock_path)
+        lock = SingleInstanceLock(cfg.lock_path)
         lock.__enter__()
     except RuntimeError as exc:
         logger.info("Another updater instance is already running (%s); launching FlClash directly.", exc)
@@ -372,93 +391,94 @@ def run_launch(cfg: AppConfig, logger: logging.Logger) -> int:
         _stamp_self_restart(cfg.state_dir)
         return 0 if launch_flclash_only(cfg.flclash_exe) is not None else 1
 
+    pid: int | None = None
     try:
-        disable_system_proxy()
-        state = load_state(cfg.state_dir)
-        tier1_url = state.get("last_url") or read_current_profile_url(
-            cfg.flclash_data_dir, cfg.profile_id
-        )
-
-        chosen_url: str | None = None
-        chosen_result: FetchResult | None = None
-
-        # Tier 1: Fast direct fetch; if valid YAML is returned, use it directly without browser.
-        if tier1_url:
-            logger.info("Launch Tier 1: Trying last known URL %s", redact_url(tier1_url))
-            try:
-                res = _fetch_profile(cfg, tier1_url)
-                chosen_url = tier1_url
-                chosen_result = res
-                logger.info(
-                    "Launch Tier 1 succeeded (%d proxies, sha256=%s).",
-                    res.proxy_count,
-                    res.sha256[:12],
-                )
-            except Exception as exc:
-                logger.warning("Launch Tier 1 failed: %s", exc)
-        else:
-            logger.info("Launch Tier 1 skipped: no cached or FlClash database subscription URL found.")
-
-        # Tier 2: Isolated browser fallback only if Tier 1 failed or URL is unavailable.
-        if chosen_result is None and not _is_example_tutorial_url(cfg.tutorial_url):
-            logger.info("Launch Tier 2: Extracting subscription URL via browser fallback.")
-            browser_profile_dir = cfg.state_dir / "browser-profile"
-            try:
-                tier2_url = extract_subscription_url_via_browser(
-                    tutorial_url=cfg.tutorial_url,
-                    profile_dir=browser_profile_dir,
-                    browser_channel=cfg.browser_channel,
-                    login_wait_seconds=cfg.login_wait_seconds,
-                )
-                res = _fetch_profile(cfg, tier2_url)
-                chosen_url = tier2_url
-                chosen_result = res
-                logger.info(
-                    "Launch Tier 2 succeeded (%d proxies, sha256=%s).",
-                    res.proxy_count,
-                    res.sha256[:12],
-                )
-            except Exception as exc:
-                logger.error("Launch Tier 2 failed: %s", exc)
-
-        if chosen_result is not None and chosen_url is not None:
-            backup_dir = cfg.state_dir / "backups"
-            backup_path = backup_profile(profile_path, backup_dir, keep=cfg.backup_keep)
-            atomic_write_profile(profile_path, chosen_result.raw_bytes)
-            logger.info(
-                "Launch wrote profile atomically (%d bytes, backup=%s).",
-                len(chosen_result.raw_bytes),
-                backup_path.name if backup_path else "none",
+        try:
+            disable_system_proxy()
+            state = load_state(cfg.state_dir)
+            tier1_url = state.get("last_url") or read_current_profile_url(
+                cfg.flclash_data_dir, cfg.profile_id
             )
-            state["last_url"] = chosen_url
-            state["last_sha256"] = chosen_result.sha256
-            state["last_updated_at"] = _utc_now_iso()
-            state["last_proxy_count"] = chosen_result.proxy_count
-            state["last_self_restart_ts"] = time.time()
-            save_state(cfg.state_dir, state)
+
+            chosen_url: str | None = None
+            chosen_result: FetchResult | None = None
+
+            # Tier 1: Fast direct fetch; if valid YAML is returned, use it directly without browser.
+            if tier1_url:
+                logger.info("Launch Tier 1: Trying last known URL %s", redact_url(tier1_url))
+                try:
+                    res = _fetch_profile(cfg, tier1_url)
+                    chosen_url = tier1_url
+                    chosen_result = res
+                    logger.info(
+                        "Launch Tier 1 succeeded (%d proxies, sha256=%s).",
+                        res.proxy_count,
+                        res.sha256[:12],
+                    )
+                except Exception as exc:
+                    logger.warning("Launch Tier 1 failed: %s", exc)
+            else:
+                logger.info("Launch Tier 1 skipped: no cached or FlClash database subscription URL found.")
+
+            # Tier 2: Isolated browser fallback only if Tier 1 failed or URL is unavailable.
+            if chosen_result is None and not _is_example_tutorial_url(cfg.tutorial_url):
+                logger.info("Launch Tier 2: Extracting subscription URL via browser fallback.")
+                try:
+                    tier2_url = extract_subscription_url_via_browser(
+                        tutorial_url=cfg.tutorial_url,
+                        profile_dir=cfg.browser_profile_dir,
+                        browser_channel=cfg.browser_channel,
+                        login_wait_seconds=cfg.login_wait_seconds,
+                    )
+                    res = _fetch_profile(cfg, tier2_url)
+                    chosen_url = tier2_url
+                    chosen_result = res
+                    logger.info(
+                        "Launch Tier 2 succeeded (%d proxies, sha256=%s).",
+                        res.proxy_count,
+                        res.sha256[:12],
+                    )
+                except Exception as exc:
+                    logger.error("Launch Tier 2 failed: %s", exc)
+
+            if chosen_result is not None and chosen_url is not None:
+                backup_path = backup_profile(profile_path, cfg.backup_dir, keep=cfg.backup_keep)
+                atomic_write_profile(profile_path, chosen_result.raw_bytes)
+                logger.info(
+                    "Launch wrote profile atomically (%d bytes, backup=%s).",
+                    len(chosen_result.raw_bytes),
+                    backup_path.name if backup_path else "none",
+                )
+                state["last_url"] = chosen_url
+                state["last_sha256"] = chosen_result.sha256
+                state["last_updated_at"] = _utc_now_iso()
+                state["last_proxy_count"] = chosen_result.proxy_count
+                state["last_self_restart_ts"] = time.time()
+                save_state(cfg.state_dir, state)
+                notify(
+                    "FlClash 启动前已更新",
+                    f"共 {chosen_result.proxy_count} 个节点，正在启动 FlClash。",
+                )
+            else:
+                logger.warning("Launch update failed; starting FlClash anyway (offline safety).")
+                notify(
+                    "FlClash 更新失败（离线保护）",
+                    "未能获取最新订阅，仍将使用现有配置启动 FlClash。",
+                )
+                _stamp_self_restart(cfg.state_dir)
+        except Exception as exc:
+            logger.exception("Unexpected error during launch update: %s; still launching FlClash.", exc)
             notify(
-                "FlClash 启动前已更新",
-                f"共 {chosen_result.proxy_count} 个节点，正在启动 FlClash。",
-            )
-        else:
-            logger.warning("Launch update failed; starting FlClash anyway (offline safety).")
-            notify(
-                "FlClash 更新失败（离线保护）",
-                "未能获取最新订阅，仍将使用现有配置启动 FlClash。",
+                "FlClash 更新异常（离线保护）",
+                "启动前检查发生异常，仍将直接启动 FlClash。",
             )
             _stamp_self_restart(cfg.state_dir)
-    except Exception as exc:
-        logger.exception("Unexpected error during launch update: %s; still launching FlClash.", exc)
-        notify(
-            "FlClash 更新异常（离线保护）",
-            "启动前检查发生异常，仍将直接启动 FlClash。",
-        )
+
+        pid = launch_flclash_only(cfg.flclash_exe)
         _stamp_self_restart(cfg.state_dir)
     finally:
         lock.__exit__(None, None, None)
 
-    pid = launch_flclash_only(cfg.flclash_exe)
-    _stamp_self_restart(cfg.state_dir)
     return 0 if pid is not None else 1
 
 
@@ -559,6 +579,7 @@ def run_check_only(cfg: AppConfig, logger: logging.Logger) -> int:
     print(f"FlClash running : {running}")
     print(f"System proxy on : {sys_proxy}")
     print(f"Mixed port      : {cfg.mixed_port}")
+    _warn_if_auto_run_disabled(cfg, logger, print_output=True)
 
     if not running:
         print("Proxy health    : skipped (FlClash not running)")
@@ -603,10 +624,9 @@ def run_setup_login(cfg: AppConfig, logger: logging.Logger) -> int:
                 "FlClash is running (healthy). Browser will connect directly via --no-proxy-server."
             )
 
-    profile_dir = cfg.state_dir / "browser-profile"
     sub_url = setup_login_session(
         tutorial_url=cfg.tutorial_url,
-        profile_dir=profile_dir,
+        profile_dir=cfg.browser_profile_dir,
         browser_channel=cfg.browser_channel,
         wait_seconds=max(cfg.login_wait_seconds, 300),
     )
@@ -628,9 +648,8 @@ def run_setup_login(cfg: AppConfig, logger: logging.Logger) -> int:
 
 def run_update(cfg: AppConfig, force: bool, logger: logging.Logger) -> int:
     """Execute the two-tier deadlock-safe FlClash profile update workflow."""
-    lock_path = cfg.state_dir / "updater.lock"
     try:
-        lock = SingleInstanceLock(lock_path)
+        lock = SingleInstanceLock(cfg.lock_path)
     except Exception as exc:
         logger.warning("Failed to initialize lock: %s", exc)
         return 1
@@ -663,6 +682,7 @@ def _fetch_profile(cfg: AppConfig, url: str) -> FetchResult:
 
 
 def _run_update_locked(cfg: AppConfig, force: bool, logger: logging.Logger) -> int:
+    _warn_if_auto_run_disabled(cfg, logger)
     # Step 1: Health-check gate (skipped on --force)
     if not force:
         if not is_flclash_running():
@@ -727,11 +747,10 @@ def _run_update_locked(cfg: AppConfig, force: bool, logger: logging.Logger) -> i
     # Step 5: Tier 2 (Browser Fallback) — isolated Playwright profile
     if chosen_result is None and not _is_example_tutorial_url(cfg.tutorial_url):
         logger.info("Tier 2: Extracting subscription URL via browser fallback.")
-        browser_profile_dir = cfg.state_dir / "browser-profile"
         try:
             tier2_url = extract_subscription_url_via_browser(
                 tutorial_url=cfg.tutorial_url,
-                profile_dir=browser_profile_dir,
+                profile_dir=cfg.browser_profile_dir,
                 browser_channel=cfg.browser_channel,
                 login_wait_seconds=cfg.login_wait_seconds,
             )
@@ -759,8 +778,7 @@ def _run_update_locked(cfg: AppConfig, force: bool, logger: logging.Logger) -> i
         return 1
 
     # Step 6: Backup & atomic write
-    backup_dir = cfg.state_dir / "backups"
-    backup_path = backup_profile(profile_path, backup_dir, keep=cfg.backup_keep)
+    backup_path = backup_profile(profile_path, cfg.backup_dir, keep=cfg.backup_keep)
     atomic_write_profile(profile_path, chosen_result.raw_bytes)
     logger.info(
         "Wrote profile atomically (%d bytes, backup=%s).",

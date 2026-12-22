@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "flclash-auto-update"
 version = "0.1.0"
-description = "Deadlock-free automatic profile updater for FlClash on Windows."
+description = "Deadlock-safe, privacy-first Windows profile auto-updater for FlClash."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"

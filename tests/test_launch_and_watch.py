@@ -476,6 +476,41 @@ class TestRunLaunchModeA(unittest.TestCase):
             mock_fetch.assert_not_called()
             mock_launch.assert_called_once_with(cfg.flclash_exe)
 
+    def test_run_launch_stamps_self_restart_before_releasing_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_config(Path(tmp), launch_cooldown_minutes=0)
+            save_state(cfg.state_dir, {"last_url": "https://sub.example.test/link/t1"})
+            res = _make_fetch_result(b"proxies:\n  - name: JP-01\n", proxy_count=4)
+            events: list[str] = []
+
+            real_lock_exit = SingleInstanceLock.__exit__
+            real_stamp = cli._stamp_self_restart
+
+            def _tracked_exit(self_lock: SingleInstanceLock, *args: object) -> None:
+                events.append("lock_exit")
+                real_lock_exit(self_lock, *args)
+
+            def _tracked_stamp(state_dir: Path) -> None:
+                events.append("stamp")
+                real_stamp(state_dir)
+
+            with mock.patch.object(cli, "is_flclash_running", return_value=False), mock.patch.object(
+                cli, "disable_system_proxy"
+            ), mock.patch.object(
+                cli, "_fetch_profile", return_value=res
+            ), mock.patch.object(
+                cli, "launch_flclash_only", side_effect=lambda _exe: (events.append("launch"), 888)[1]
+            ), mock.patch.object(
+                cli, "_stamp_self_restart", side_effect=_tracked_stamp
+            ), mock.patch.object(
+                SingleInstanceLock, "__exit__", _tracked_exit
+            ), mock.patch.object(cli, "notify"):
+                rc = cli.run_launch(cfg, self.logger)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(events, ["launch", "stamp", "lock_exit"])
+            self.assertIn("last_self_restart_ts", load_state(cfg.state_dir))
+
 
 class TestRunWatchModeB(unittest.TestCase):
     def setUp(self) -> None:

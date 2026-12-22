@@ -175,32 +175,38 @@ def _discover_flclash_exe() -> Path | None:
     return None
 
 
-def _read_shared_preferences(data_dir: Path) -> tuple[str | None, int | None]:
-    """Read currentProfileId and mixed-port from FlClash's shared_preferences.json."""
-    prefs_path = data_dir / "shared_preferences.json"
-    if not prefs_path.is_file():
-        return None, None
+def _load_flutter_config(data_dir: Path) -> dict[str, Any] | None:
+    """Safely load and parse flutter.config from FlClash's shared_preferences.json."""
+    prefs_path = Path(data_dir) / "shared_preferences.json"
     try:
+        if not prefs_path.is_file():
+            return None
         raw = json.loads(prefs_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         logger.debug("Failed to read shared_preferences.json: %s", exc)
-        return None, None
+        return None
 
     if not isinstance(raw, dict):
-        return None, None
+        return None
 
     flutter_cfg = raw.get("flutter.config")
     if isinstance(flutter_cfg, str):
         try:
             cfg_obj = json.loads(flutter_cfg)
         except json.JSONDecodeError:
-            return None, None
+            return None
     elif isinstance(flutter_cfg, dict):
         cfg_obj = flutter_cfg
     else:
-        return None, None
+        return None
 
-    if not isinstance(cfg_obj, dict):
+    return cfg_obj if isinstance(cfg_obj, dict) else None
+
+
+def _read_shared_preferences(data_dir: Path) -> tuple[str | None, int | None]:
+    """Read currentProfileId and mixed-port from FlClash's shared_preferences.json."""
+    cfg_obj = _load_flutter_config(data_dir)
+    if cfg_obj is None:
         return None, None
 
     profile_id: str | None = None
@@ -224,6 +230,20 @@ def _read_shared_preferences(data_dir: Path) -> tuple[str | None, int | None]:
             pass
 
     return profile_id, mixed_port
+
+
+def read_flclash_auto_run(data_dir: Path) -> bool | None:
+    """Read appSettingProps.autoRun from FlClash's shared_preferences.json (read-only)."""
+    cfg_obj = _load_flutter_config(data_dir)
+    if cfg_obj is None:
+        return None
+    app_settings = cfg_obj.get("appSettingProps")
+    if not isinstance(app_settings, dict):
+        return None
+    auto_run = app_settings.get("autoRun")
+    if isinstance(auto_run, bool):
+        return auto_run
+    return None
 
 
 def _open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:

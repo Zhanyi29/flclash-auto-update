@@ -523,6 +523,13 @@ def _launch_native_browser_for_login(
     CDP, or evasion flags. Waits for the user to close the browser window so Chromium
     flushes its cookie database cleanly before Playwright reads it.
     """
+    parsed_url = urlparse(tutorial_url or "")
+    if parsed_url.scheme.lower() not in ("http", "https") or not parsed_url.netloc:
+        raise ValueError(
+            f"Refusing to launch native browser with non-HTTP(S) tutorial_url: "
+            f"{redact_url(tutorial_url)}"
+        )
+
     profile_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         str(exe),
@@ -553,6 +560,17 @@ def _launch_native_browser_for_login(
     try:
         proc.wait(timeout=max(1, wait_seconds))
     except subprocess.TimeoutExpired as exc:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        except OSError:
+            pass
         raise RuntimeError(
             f"Timed out after {wait_seconds}s waiting for the login browser window "
             f"({exe.name}) to close."

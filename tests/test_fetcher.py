@@ -202,6 +202,22 @@ class TestFetcher(unittest.TestCase):
         self.assertEqual(m_get.call_args_list[1].args[0], ipv4_target)
         self.assertFalse(m_get.call_args_list[1].kwargs["verify"])
 
+    def test_fetch_refuses_insecure_ip_tls_retry_when_failed_url_is_not_https(self) -> None:
+        initial_url = "https://sub.example.test/link/demo"
+        http_ipv4_target = f"http://{_TEST_IPV4}:8080/link/final"
+        tls_exc = httpx.ConnectError(
+            "certificate verify failed", request=httpx.Request("GET", http_ipv4_target)
+        )
+
+        with mock.patch(
+            "flclash_auto_update.fetcher._http_get", side_effect=tls_exc
+        ) as m_get:
+            with self.assertRaisesRegex(RuntimeError, "TLS certificate verification failed"):
+                fetch_and_validate_profile(initial_url, allow_insecure_ip_tls=True)
+
+        m_get.assert_called_once()
+        self.assertTrue(m_get.call_args.kwargs["verify"])
+
     def test_fetch_rejects_invalid_url_scheme(self) -> None:
         with self.assertRaises(ValueError):
             fetch_and_validate_profile("ftp://sub.example.test/a")

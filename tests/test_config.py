@@ -15,6 +15,7 @@ from flclash_auto_update.config import (
     load_config,
     load_state,
     read_current_profile_url,
+    read_flclash_auto_run,
     redact_url,
     save_state,
 )
@@ -180,6 +181,52 @@ class TestConfig(unittest.TestCase):
             self.assertIsNone(read_current_profile_url(data_dir, "987654321"))
             self.assertIsNone(read_current_profile_url(data_dir, "000000"))
             self.assertIsNone(read_current_profile_url(data_dir, ""))
+
+    def test_read_flclash_auto_run_states_and_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "clash"
+            data_dir.mkdir(parents=True)
+            # Missing file -> None
+            self.assertIsNone(read_flclash_auto_run(data_dir))
+
+            prefs_path = data_dir / "shared_preferences.json"
+            # Explicit True
+            prefs_path.write_text(
+                json.dumps(
+                    {"flutter.config": json.dumps({"appSettingProps": {"autoRun": True}})}
+                ),
+                encoding="utf-8",
+            )
+            self.assertIs(read_flclash_auto_run(data_dir), True)
+
+            # Explicit False (dict form)
+            prefs_path.write_text(
+                json.dumps({"flutter.config": {"appSettingProps": {"autoRun": False}}}),
+                encoding="utf-8",
+            )
+            self.assertIs(read_flclash_auto_run(data_dir), False)
+
+            # Non-bool value -> None
+            prefs_path.write_text(
+                json.dumps({"flutter.config": {"appSettingProps": {"autoRun": 0}}}),
+                encoding="utf-8",
+            )
+            self.assertIsNone(read_flclash_auto_run(data_dir))
+
+            # Missing appSettingProps -> None
+            prefs_path.write_text(
+                json.dumps({"flutter.config": {"currentProfileId": "123"}}),
+                encoding="utf-8",
+            )
+            self.assertIsNone(read_flclash_auto_run(data_dir))
+
+            # Invalid JSON -> None
+            prefs_path.write_text("{not-json", encoding="utf-8")
+            self.assertIsNone(read_flclash_auto_run(data_dir))
+
+            # OSError during is_file() -> None
+            with mock.patch.object(Path, "is_file", side_effect=OSError("perm denied")):
+                self.assertIsNone(read_flclash_auto_run(data_dir))
 
 
 if __name__ == "__main__":

@@ -30,7 +30,7 @@ flowchart TD
     G -- "是" --> K["备份旧配置并原子写入新 YAML"]
     G -- "否" --> H["Tier 2: 隔离浏览器无头打开教程页提取链接"]
     H --> I{"登录态有效?"}
-    I -- "否/遇到验证码" --> J["弹出 Toast 提醒并打开可见浏览器等待人工登录"]
+    I -- "否/遇到验证码" --> J["弹出 Toast 提醒并启动原版 Edge/Chrome 等待人工登录并关闭窗口"]
     J --> H2["提取新订阅 URL 并直连下载校验"]
     I -- "是" --> H2
     H2 --> K
@@ -51,9 +51,9 @@ flowchart TD
 
 ## 安全与隐私承诺
 
-- **不保存明文密码**：仅在隔离的 Playwright 浏览器目录中保留登录会话 Cookie。
-- **绝不绕过验证码 / Turnstile**：遇到登录跳转或人机验证时，立即停止无头尝试，发出 Windows 通知并打开可见窗口交由用户人工完成。
-- **隔离浏览器环境**：使用独立的 `browser-profile/` 目录与 `--no-proxy-server` 启动参数，不触碰日常主力浏览器数据。
+- **不保存明文密码**：仅在隔离的浏览器配置目录 `browser-profile/` 中保留登录会话 Cookie。
+- **绝不绕过验证码 / Turnstile**：遇到登录跳转或人机验证时，立即停止无头尝试，发出 Windows 通知并启动本机**未修改的原版 Edge/Chrome**（独立 `--user-data-dir`，无自动化标记）交由用户人工完成，**关闭该窗口**后 Playwright 仅读取已保存的会话继续提取订阅链接。
+- **隔离浏览器环境**：使用独立的 `%LOCALAPPDATA%\FlClashAutoUpdate\browser-profile\` 目录与 `--no-proxy-server` 启动参数，不触碰日常主力浏览器数据。
 - **日志脱敏**：`redact_url()` 会自动隐藏订阅 URL 中的敏感查询参数、长路径 token 以及裸 IPv4 地址。
 - **数据库只读访问**：读取 FlClash 的 `database.sqlite` 时严格使用 `mode=ro` 只读 URI，绝不写入 FlClash 内部数据库。
 - **Git 友好**：`config.json`、`state.json`、`backups/`、`browser-profile/` 和日志默认全部被 `.gitignore` 忽略。
@@ -111,8 +111,8 @@ Copy-Item config.example.json config.json
 
 打开 FlClash，确认以下两项：
 
-1. **开启 `Auto Run`（自动运行 / 开机启动后自动开启代理）**，确保工具重启 FlClash 后代理立即恢复。
-2. **关闭对应订阅配置的 `Auto Update`（自动更新）**，避免 FlClash 内置更新在死代理状态下争抢并覆盖配置。
+1. **开启 `Auto Run`（启动 FlClash 时自动开启代理）**：在 FlClash v0.8.94 中文界面中位于 **`工具 → 应用程序 → 自动运行`**，确保工具重启 FlClash 后代理立即恢复。
+2. **关闭对应订阅配置的 `Auto Update`（自动更新）**：在 **`配置 → 当前配置 → 关闭自动更新`**，避免 FlClash 内置更新在死代理状态下争抢并覆盖配置。
 
 ### 4. 首次登录绑定
 
@@ -123,6 +123,8 @@ Copy-Item config.example.json config.json
 - **关闭该浏览器窗口**后，脚本会自动使用匹配的浏览器内核读取已保存的登录态并提取订阅链接写入 `state.json`。
 
 > 当后续登录态过期或再次触发人机验证时，Tier 2 兜底也会同样弹出原版 Edge/Chrome 窗口，登录并关闭窗口即可自动继续更新。
+>
+> **订阅链接自动提取机制**：除直接解析页面中的订阅链接与 `install-config` 深链接外，若教程页仅在点击按钮时动态生成或写入剪贴板，工具会在导航前注入**被动剪贴板捕获钩子**（监听 `navigator.clipboard.writeText`、`document.execCommand("copy")` 与 `copy` 事件），并自动点击可见的 **「复制 Clash 订阅链接」 / 「复制订阅链接」** 等复制按钮（跳过「一键导入」按钮）以捕获真实订阅地址。
 
 ### 5. 手动测试一键更新
 
@@ -155,7 +157,7 @@ Copy-Item config.example.json config.json
 3. 启动行为：
    - **FlClash 未运行**：
      - 若距上次更新不足 `launch_cooldown_minutes`（默认 `30` 分钟，设为 `0` 表示每次都检查）且本地配置存在，则跳过网络请求，**直接启动 FlClash**。
-     - 否则先关闭系统代理，依次执行 **Tier 1**（直连拉取缓存/数据库 URL；只要返回有效 YAML 就直接使用，不启动浏览器避免拖慢打开速度）→ **Tier 2**（仅 Tier 1 失败或无 URL 时走隔离浏览器兜底），备份并原子写入新配置，记录状态后启动 `FlClash.exe`。
+     - 否则先关闭系统代理，依次执行 **Tier 1**（直连拉取缓存/数据库 URL；只要返回有效 YAML 就直接使用，不启动浏览器避免拖慢打开速度）→ **Tier 2**（仅 Tier 1 失败或无 URL 时先用无头 Playwright 读取隔离配置目录提取；若登录态失效或遇到人机验证，则弹出原版 Edge/Chrome 登录并关闭窗口后继续），备份并原子写入新配置，记录状态后启动 `FlClash.exe`。
      - **离线保护**：即便更新失败（例如无网络或超时），也会记录日志并弹出 Toast 警告，同时**照常启动 `FlClash.exe`**，绝不阻断使用。
    - **FlClash 已运行**：检查代理健康度；健康则直接唤起现有 FlClash 窗口，异常则自动执行恢复更新。
 
@@ -192,7 +194,7 @@ flclash-auto-update/
 ├── scripts/
 │   ├── 01_首次登录绑定.bat              # 步骤 1：打开原版浏览器完成首次登录
 │   ├── 02_一键更新梯子.bat              # 步骤 2：强制立即更新一次
-│   ├── 03_创建桌面启动快捷方式.bat      # 步骤 3：生成桌面 FlClash (自动更新) 快捷方式
+│   ├── 03_创建桌面启动快捷方式.bat      # 模式 A：生成桌面 FlClash (自动更新) 快捷方式
 │   └── advanced/                        # 进阶后台自动化任务（按需安装/卸载）
 │       ├── 安装启动监听.bat
 │       ├── 卸载启动监听.bat
@@ -225,7 +227,7 @@ python -m flclash_auto_update [选项]
 
   --force              跳过运行状态与健康检查，强制立即更新订阅
   --check-only         仅检测 FlClash 运行状态、系统代理与代理连通性
-  --setup-login        打开隔离浏览器完成首次人工登录并提取订阅链接
+  --setup-login        启动原版 Edge/Chrome（隔离 --user-data-dir）人工登录，关闭窗口后由 Playwright 读取会话并提取订阅链接
   --launch             模式 A：启动前按冷却期检查并更新，然后启动 FlClash（离线保护）
   --create-shortcut    在桌面创建使用 FlClash 原版图标的 --launch 快捷方式
   --watch              模式 B：前台/后台运行轻量进程监听器，检测新启动并自动触发更新
@@ -254,12 +256,13 @@ python -m flclash_auto_update [选项]
 请先在 FlClash 中成功导入并激活过一次订阅配置，再运行本工具；或手动在 `config.json` 中填入对应的 `profile_id`。
 
 ### Q3: 更新后依然无法上网
-- 查看日志目录（默认 `logs/updater.log`）确认失败阶段。
+- 查看默认日志文件 **`%LOCALAPPDATA%\FlClashAutoUpdate\logs\updater.log`** 确认失败阶段（若配置了自定义 `state_dir`，则为 `<state_dir>\logs\updater.log`）。
+- 默认运行态目录为 **`%LOCALAPPDATA%\FlClashAutoUpdate\`**，包含 `state.json`、`backups/`、`browser-profile/` 和 `logs/`。
 - 本工具在 Tier 1 和 Tier 2 都失败时，会保持系统代理关闭以免浏览器完全断网。
-- 如果重启后健康检查失败，工具会自动从 `backups/` 回滚到上一份可用配置。
+- 如果重启后健康检查失败，工具会自动从 `%LOCALAPPDATA%\FlClashAutoUpdate\backups\` 回滚到上一份可用配置。
 
 ### Q4: 定时任务触发时浏览器弹出来了
-说明隔离浏览器中保存的站点登录态已过期或触发了人机验证，直接在弹出的窗口中完成登录即可，工具会自动继续提取新订阅并完成恢复。
+说明 `%LOCALAPPDATA%\FlClashAutoUpdate\browser-profile\` 中保存的站点登录态已过期或触发了人机验证，直接在弹出的原版 Edge/Chrome 窗口中完成登录并**关闭该窗口**，Playwright 会自动读取已保存的会话继续提取新订阅并完成恢复。
 
 ---
 

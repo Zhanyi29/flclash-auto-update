@@ -63,6 +63,13 @@ def extract_subscription_url_from_uri(uri: str) -> str | None:
     return None
 
 
+def _is_https_url(url: str) -> bool:
+    try:
+        return urlsplit(url).scheme.lower() == "https"
+    except ValueError:
+        return False
+
+
 def _is_ipv4_host(url: str) -> bool:
     try:
         host = urlsplit(url).hostname
@@ -183,7 +190,7 @@ def fetch_and_validate_profile(
                 else url
             )
             failed_redacted = redact_url(failed_url)
-            if _is_ipv4_host(failed_url) and allow_insecure_ip_tls:
+            if _is_https_url(failed_url) and _is_ipv4_host(failed_url) and allow_insecure_ip_tls:
                 logger.warning(
                     "TLS verification failed for raw IPv4 host %s; retrying with verify=False "
                     "because allow_insecure_ip_tls=true.",
