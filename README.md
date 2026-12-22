@@ -95,7 +95,11 @@ Copy-Item config.example.json config.json
   "preferred_node_patterns": ["Pro-日本-BGP-01", "Pro-日本-BGP", "日本", "JP"],
   "reorder_preferred_nodes": true,
   "allow_insecure_ip_tls": false,
-  "daily_schedule_time": "09:00"
+  "daily_schedule_time": "09:00",
+  "launch_cooldown_minutes": 30,
+  "watch_poll_seconds": 3.0,
+  "watch_startup_grace_seconds": 8.0,
+  "watch_update_on_new_day": true
 }
 ```
 
@@ -123,7 +127,7 @@ Copy-Item config.example.json config.json
 - 日志显示校验通过、原子写入、重启 FlClash 及健康检查 OK；
 - 收到 Windows 更新成功 Toast 通知。
 
-### 6. 注册 Windows 定时任务
+### 6. 注册 Windows 定时任务（可选）
 
 双击运行 `scripts\安装定时任务.bat`（无需管理员权限），会自动创建两个当前用户的任务计划：
 
@@ -134,18 +138,60 @@ Copy-Item config.example.json config.json
 
 ---
 
+## 每次打开 FlClash 时自动启动（两种模式）
+
+除了定时任务外，本项目还提供两种**零管理员权限**、**防重启死循环**的“打开 FlClash 自动触发”方案，可根据习惯任选其一（也可配合使用）：
+
+### 模式 A：桌面启动器快捷方式（`--launch` / `--create-shortcut`，推荐）
+
+**零后台常驻**，双击带有 FlClash 原版图标的桌面快捷方式 `FlClash (自动更新)`：
+
+1. 双击运行 `scripts\创建桌面启动快捷方式.bat`（或执行 `python -m flclash_auto_update --create-shortcut`）。
+2. 之后用桌面上的 **`FlClash (自动更新)`** 图标启动 FlClash（使用 `pythonw.exe` 无黑框运行）。
+3. 启动行为：
+   - **FlClash 未运行**：
+     - 若距上次更新不足 `launch_cooldown_minutes`（默认 `30` 分钟，设为 `0` 表示每次都检查）且本地配置存在，则跳过网络请求，**直接启动 FlClash**。
+     - 否则先关闭系统代理，依次执行 **Tier 1**（直连拉取缓存/数据库 URL；只要返回有效 YAML 就直接使用，不启动浏览器避免拖慢打开速度）→ **Tier 2**（仅 Tier 1 失败或无 URL 时走隔离浏览器兜底），备份并原子写入新配置，记录状态后启动 `FlClash.exe`。
+     - **离线保护**：即便更新失败（例如无网络或超时），也会记录日志并弹出 Toast 警告，同时**照常启动 `FlClash.exe`**，绝不阻断使用。
+   - **FlClash 已运行**：检查代理健康度；健康则直接唤起现有 FlClash 窗口，异常则自动执行恢复更新。
+
+### 模式 B：轻量后台进程监听（`--watch` / `--install-watcher`）
+
+即使你习惯直接点击**原版 FlClash 图标**（或开始菜单/任务栏固定图标）也能自动触发，无需管理员权限：
+
+1. 双击运行 `scripts\安装启动监听.bat`（或执行 `python -m flclash_auto_update --install-watcher`），注册当前用户的 `FlClashAutoUpdate_Watcher` 登录启动任务（延迟 15 秒启动，使用 `pythonw.exe` 无黑框运行）。
+2. 工作原理：
+   - 使用 Windows `Toolhelp32` API（`CreateToolhelp32Snapshot`）每 `watch_poll_seconds`（默认 `3.0` 秒）零闪烁检测 `FlClash.exe` 进程集合。
+   - 仅当检测到“从无到有”的新启动事件（忽略监听器启动前已运行的实例），等待 `watch_startup_grace_seconds`（默认 `8.0` 秒）让内核完成初始化。
+   - 若满足以下任一条件，自动执行更新恢复：
+     - `watch_update_on_new_day` 为 `true` 且距离上次更新已跨过本地自然日；
+     - 代理健康检查失败。
+   - 否则静默不做任何操作，零打扰。
+3. 如需卸载，双击运行 `scripts\卸载启动监听.bat`（或执行 `python -m flclash_auto_update --uninstall-watcher`）。
+
+### 防死循环保护（Anti-Loop Guard）
+
+脚本每次通过 `run_update` / `run_launch` 自行重启（或回滚）FlClash 前后，都会向 `state.json` 写入时间戳 `last_self_restart_ts`。进程监听器检测到新启动事件时，若距离上次脚本自重启不足 **60 秒**，会自动忽略该事件，彻底杜绝无限重启循环。
+
+---
+
 ## CLI 参数说明
 
 ```text
 python -m flclash_auto_update [选项]
 
-  --force            跳过运行状态与健康检查，强制立即更新订阅
-  --check-only       仅检测 FlClash 运行状态、系统代理与代理连通性
-  --setup-login      打开隔离浏览器完成首次人工登录并提取订阅链接
-  --install-task     注册登录自启（+45s）与每日定时任务（使用 pythonw.exe 无黑框运行）
-  --uninstall-task   卸载已注册的两个定时任务
-  --config <path>    指定自定义 config.json 路径
-  --verbose          输出详细调试日志
+  --force              跳过运行状态与健康检查，强制立即更新订阅
+  --check-only         仅检测 FlClash 运行状态、系统代理与代理连通性
+  --setup-login        打开隔离浏览器完成首次人工登录并提取订阅链接
+  --launch             模式 A：启动前按冷却期检查并更新，然后启动 FlClash（离线保护）
+  --create-shortcut    在桌面创建使用 FlClash 原版图标的 --launch 快捷方式
+  --watch              模式 B：前台/后台运行轻量进程监听器，检测新启动并自动触发更新
+  --install-watcher    注册登录自启的进程监听任务（FlClashAutoUpdate_Watcher）
+  --uninstall-watcher  卸载进程监听任务
+  --install-task       注册登录自启（+45s）与每日定时任务（使用 pythonw.exe 无黑框运行）
+  --uninstall-task     卸载已注册的两个定时任务
+  --config <path>      指定自定义 config.json 路径
+  --verbose            输出详细调试日志
 ```
 
 ---

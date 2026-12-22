@@ -73,6 +73,10 @@ class AppConfig:
     login_wait_seconds: int = 180
     backup_keep: int = 5
     daily_schedule_time: str = "09:00"
+    launch_cooldown_minutes: int = 30
+    watch_poll_seconds: float = 3.0
+    watch_startup_grace_seconds: float = 8.0
+    watch_update_on_new_day: bool = True
     state_dir: Path = field(default_factory=lambda: Path("."))
 
     @property
@@ -369,6 +373,12 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         login_wait_seconds=max(10, int(data.get("login_wait_seconds", 180))),
         backup_keep=max(1, int(data.get("backup_keep", 5))),
         daily_schedule_time=str(data.get("daily_schedule_time") or "09:00").strip(),
+        launch_cooldown_minutes=max(0, int(data.get("launch_cooldown_minutes", 30))),
+        watch_poll_seconds=max(0.5, float(data.get("watch_poll_seconds", 3.0))),
+        watch_startup_grace_seconds=max(
+            0.0, float(data.get("watch_startup_grace_seconds", 8.0))
+        ),
+        watch_update_on_new_day=bool(data.get("watch_update_on_new_day", True)),
         state_dir=state_dir,
     )
 

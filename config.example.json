@@ -21,5 +21,9 @@
   "login_wait_seconds": 180,
   "backup_keep": 5,
   "daily_schedule_time": "09:00",
+  "launch_cooldown_minutes": 30,
+  "watch_poll_seconds": 3.0,
+  "watch_startup_grace_seconds": 8.0,
+  "watch_update_on_new_day": true,
   "state_dir": ""
 }

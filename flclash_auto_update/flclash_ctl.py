@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import csv
 import ctypes
+import io
 import logging
 import os
 import shutil
@@ -103,6 +106,97 @@ def _is_process_running(image_name: str) -> bool:
 def is_flclash_running() -> bool:
     """Return True if FlClash.exe is currently running."""
     return _is_process_running("FlClash.exe")
+
+
+_TH32CS_SNAPPROCESS = 0x00000002
+
+
+def _get_pids_via_toolhelp(image_name: str) -> set[int]:
+    """Enumerate matching process PIDs via Windows Toolhelp32 API (zero console flash)."""
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    invalid_handle = ctypes.c_void_p(-1).value
+    snapshot = kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snapshot or snapshot == invalid_handle:
+        raise OSError(ctypes.get_last_error(), "CreateToolhelp32Snapshot failed")
+
+    target = image_name.lower()
+    pids: set[int] = set()
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            while True:
+                if entry.szExeFile.lower() == target:
+                    pids.add(int(entry.th32ProcessID))
+                if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                    break
+    finally:
+        kernel32.CloseHandle(snapshot)
+    return pids
+
+
+def _get_pids_via_tasklist(image_name: str) -> set[int]:
+    """Fallback PID lookup using tasklist CSV output."""
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.run(
+        ["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/FO", "CSV", "/NH"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=5,
+        check=False,
+        creationflags=creationflags,
+    )
+    target = image_name.lower()
+    pids: set[int] = set()
+    for row in csv.reader(io.StringIO(proc.stdout or "")):
+        if len(row) >= 2 and row[0].strip().lower() == target:
+            try:
+                pids.add(int(row[1].strip()))
+            except ValueError:
+                continue
+    return pids
+
+
+def get_flclash_pids(image_name: str = "FlClash.exe") -> set[int]:
+    """Return PIDs of running image_name processes using Toolhelp32 (tasklist fallback)."""
+    if sys.platform != "win32":
+        return set()
+    try:
+        return _get_pids_via_toolhelp(image_name)
+    except Exception as exc:
+        logger.debug("Toolhelp32 PID lookup failed for %s: %s; falling back to tasklist", image_name, exc)
+    try:
+        return _get_pids_via_tasklist(image_name)
+    except Exception as exc:
+        logger.debug("tasklist PID lookup failed for %s: %s", image_name, exc)
+        return set()
 
 
 def check_proxy_health(
@@ -269,14 +363,12 @@ def _is_port_listening(port: int, host: str = "127.0.0.1", timeout: float = 0.5)
         return False
 
 
-def start_flclash(
-    flclash_exe: Path, mixed_port: int, wait_timeout: float = 15.0
-) -> bool:
-    """Launch FlClash.exe detached and wait until mixed_port accepts TCP connections."""
+def launch_flclash_only(flclash_exe: Path) -> int | None:
+    """Launch FlClash.exe detached without waiting for mixed_port; return PID or None."""
     exe = Path(flclash_exe)
     if not exe.is_file():
         logger.error("FlClash executable not found: %s", exe)
-        return False
+        return None
 
     creationflags = 0
     if sys.platform == "win32":
@@ -285,7 +377,7 @@ def start_flclash(
         )
 
     try:
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [str(exe)],
             cwd=str(exe.parent),
             stdin=subprocess.DEVNULL,
@@ -294,8 +386,18 @@ def start_flclash(
             creationflags=creationflags,
             close_fds=True,
         )
+        logger.info("Launched FlClash executable (pid=%s): %s", proc.pid, exe)
+        return proc.pid
     except OSError as exc:
         logger.error("Failed to launch FlClash (%s): %s", exe, exc)
+        return None
+
+
+def start_flclash(
+    flclash_exe: Path, mixed_port: int, wait_timeout: float = 15.0
+) -> bool:
+    """Launch FlClash.exe detached and wait until mixed_port accepts TCP connections."""
+    if launch_flclash_only(flclash_exe) is None:
         return False
 
     deadline = time.monotonic() + max(1.0, float(wait_timeout))
@@ -309,6 +411,112 @@ def start_flclash(
         "Timed out waiting for FlClash to listen on 127.0.0.1:%d", mixed_port
     )
     return False
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _resolve_pythonw_exe() -> Path:
+    exe = Path(sys.executable)
+    candidate = exe.with_name("pythonw.exe")
+    if candidate.is_file():
+        return candidate
+    return exe
+
+
+def _resolve_desktop_dir() -> Path:
+    if sys.platform == "win32":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    "[Environment]::GetFolderPath('Desktop')",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=10,
+                check=False,
+                creationflags=creationflags,
+            )
+            desktop_str = (proc.stdout or "").strip()
+            if proc.returncode == 0 and desktop_str:
+                return Path(desktop_str)
+        except Exception as exc:
+            logger.debug("PowerShell Desktop path lookup failed: %s", exc)
+    return Path.home() / "Desktop"
+
+
+def create_desktop_launcher_shortcut(
+    repo_root: Path,
+    flclash_exe: Path,
+    *,
+    entry_script: Path | None = None,
+    shortcut_name: str = "FlClash (自动更新).lnk",
+    pythonw_exe: Path | None = None,
+    desktop_dir: Path | None = None,
+) -> Path:
+    """Create a Desktop shortcut that runs --launch via pythonw.exe with FlClash's real icon."""
+    if sys.platform != "win32":
+        raise RuntimeError("Desktop shortcut creation is only supported on Windows.")
+
+    target_desktop = Path(desktop_dir) if desktop_dir is not None else _resolve_desktop_dir()
+    target_desktop.mkdir(parents=True, exist_ok=True)
+    shortcut_path = target_desktop / shortcut_name
+
+    target_pythonw = Path(pythonw_exe) if pythonw_exe is not None else _resolve_pythonw_exe()
+    work_dir = Path(repo_root)
+    exe_path = Path(flclash_exe)
+
+    if entry_script is not None:
+        arguments = f'"{Path(entry_script)}"'
+    else:
+        arguments = "-m flclash_auto_update --launch"
+
+    icon_location = f"{exe_path},0"
+    ps_script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "$shell = New-Object -ComObject WScript.Shell\n"
+        f"$shortcut = $shell.CreateShortcut({_ps_quote(str(shortcut_path))})\n"
+        f"$shortcut.TargetPath = {_ps_quote(str(target_pythonw))}\n"
+        f"$shortcut.Arguments = {_ps_quote(arguments)}\n"
+        f"$shortcut.WorkingDirectory = {_ps_quote(str(work_dir))}\n"
+        f"$shortcut.IconLocation = {_ps_quote(icon_location)}\n"
+        "$shortcut.Description = 'FlClash (启动前自动检查并更新订阅)'\n"
+        "$shortcut.Save()\n"
+    )
+    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            encoded,
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=15,
+        check=False,
+        creationflags=creationflags,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"Failed to create desktop shortcut: {detail}")
+
+    logger.info("Created desktop launcher shortcut: %s", shortcut_path)
+    return shortcut_path
 
 
 def rollback_profile(

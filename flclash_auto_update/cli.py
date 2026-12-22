@@ -8,9 +8,10 @@ import logging
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from .browser_auth import (
     extract_subscription_url_via_browser,
@@ -30,8 +31,12 @@ from .flclash_ctl import (
     atomic_write_profile,
     backup_profile,
     check_proxy_health,
+    create_desktop_launcher_shortcut,
+    disable_system_proxy,
+    get_flclash_pids,
     get_system_proxy_enabled,
     is_flclash_running,
+    launch_flclash_only,
     rollback_profile,
     start_flclash,
     stop_flclash,
@@ -40,6 +45,8 @@ from .notifier import notify, setup_logging
 
 TASK_LOGON_NAME = "FlClashAutoUpdate_Logon"
 TASK_DAILY_NAME = "FlClashAutoUpdate_Daily"
+TASK_WATCHER_NAME = "FlClashAutoUpdate_Watcher"
+SELF_RESTART_SUPPRESS_SECONDS = 60.0
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
@@ -62,6 +69,55 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _parse_iso_timestamp(value: Any) -> datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _is_within_cooldown(state: dict[str, Any], cooldown_minutes: int) -> bool:
+    if cooldown_minutes <= 0:
+        return False
+    dt = _parse_iso_timestamp(state.get("last_updated_at"))
+    if dt is None:
+        return False
+    elapsed = (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds()
+    return 0.0 <= elapsed < cooldown_minutes * 60.0
+
+
+def _is_new_local_day(state: dict[str, Any]) -> bool:
+    dt = _parse_iso_timestamp(state.get("last_updated_at"))
+    if dt is None:
+        return True
+    return dt.astimezone().date() != datetime.now().astimezone().date()
+
+
+def _is_within_self_restart_window(
+    state: dict[str, Any], window_seconds: float = SELF_RESTART_SUPPRESS_SECONDS
+) -> bool:
+    raw_ts = state.get("last_self_restart_ts")
+    if raw_ts is None:
+        return False
+    try:
+        ts = float(raw_ts)
+    except (TypeError, ValueError):
+        return False
+    elapsed = time.time() - ts
+    return 0.0 <= elapsed < window_seconds
+
+
+def _stamp_self_restart(state_dir: Path) -> None:
+    state = load_state(state_dir)
+    state["last_self_restart_ts"] = time.time()
+    save_state(state_dir, state)
+
+
 def _is_example_tutorial_url(url: str) -> bool:
     if not url:
         return True
@@ -77,20 +133,32 @@ def _resolve_pythonw() -> Path:
     return exe
 
 
-def _write_scheduled_entry_script(cfg: AppConfig, config_path: Path | None) -> Path:
-    """Create a tiny launcher script so scheduled tasks work from any cwd."""
+def _write_entry_script(
+    cfg: AppConfig,
+    config_path: Path | None,
+    filename: str,
+    extra_args: list[str],
+) -> Path:
+    """Create a tiny launcher script so scheduled/shortcut entries work from any cwd."""
     repo_root = Path(__file__).resolve().parent.parent
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
-    entry_path = cfg.state_dir / "scheduled_entry.py"
-    args_literal = f"['--config', {str(config_path)!r}]" if config_path else "[]"
+    entry_path = cfg.state_dir / filename
+    cli_args = list(extra_args)
+    if config_path:
+        cli_args.extend(["--config", str(config_path)])
     script = (
         "import sys\n"
         f"sys.path.insert(0, {str(repo_root)!r})\n"
         "from flclash_auto_update.cli import main\n"
-        f"raise SystemExit(main({args_literal}))\n"
+        f"raise SystemExit(main({cli_args!r}))\n"
     )
     entry_path.write_text(script, encoding="utf-8")
     return entry_path
+
+
+def _write_scheduled_entry_script(cfg: AppConfig, config_path: Path | None) -> Path:
+    """Create a tiny launcher script so scheduled tasks work from any cwd."""
+    return _write_entry_script(cfg, config_path, "scheduled_entry.py", [])
 
 
 def _run_schtasks(args: list[str], logger: logging.Logger) -> subprocess.CompletedProcess[str]:
@@ -188,6 +256,300 @@ def uninstall_tasks(logger: logging.Logger) -> int:
                 logger.error("Failed to delete task %s: %s", name, detail)
                 print(f"[ERROR] 卸载定时任务失败 ({name}): {detail}")
     return 0 if ok else 1
+
+
+def install_watcher(
+    cfg: AppConfig,
+    config_path: Path | None,
+    logger: logging.Logger,
+) -> int:
+    """Register a logon Task Scheduler entry running the lightweight process watcher."""
+    pythonw = _resolve_pythonw()
+    entry_script = _write_entry_script(cfg, config_path, "watcher_entry.py", ["--watch"])
+    task_cmd = f'"{pythonw}" "{entry_script}"'
+    args = [
+        "/Create",
+        "/F",
+        "/TN",
+        TASK_WATCHER_NAME,
+        "/SC",
+        "ONLOGON",
+        "/DELAY",
+        "0000:15",
+        "/TR",
+        task_cmd,
+    ]
+    proc = _run_schtasks(args, logger)
+    if proc.returncode == 0:
+        logger.info("Installed watcher scheduled task: %s", TASK_WATCHER_NAME)
+        print(f"[OK] 已安装启动监听任务: {TASK_WATCHER_NAME}")
+        return 0
+    detail = (proc.stderr or proc.stdout).strip()
+    logger.error("Failed to install watcher task %s: %s", TASK_WATCHER_NAME, detail)
+    print(f"[ERROR] 安装启动监听任务失败 ({TASK_WATCHER_NAME}): {detail}")
+    return 1
+
+
+def uninstall_watcher(logger: logging.Logger) -> int:
+    """Remove the watcher scheduled task cleanly."""
+    proc = _run_schtasks(["/Delete", "/TN", TASK_WATCHER_NAME, "/F"], logger)
+    if proc.returncode == 0:
+        logger.info("Deleted watcher scheduled task: %s", TASK_WATCHER_NAME)
+        print(f"[OK] 已卸载启动监听任务: {TASK_WATCHER_NAME}")
+        return 0
+    detail = (proc.stderr or proc.stdout).strip()
+    if "cannot find" in detail.lower() or "找不到" in detail:
+        logger.info("Watcher scheduled task not present (skipping): %s", TASK_WATCHER_NAME)
+        print(f"[SKIP] 启动监听任务不存在: {TASK_WATCHER_NAME}")
+        return 0
+    logger.error("Failed to delete watcher task %s: %s", TASK_WATCHER_NAME, detail)
+    print(f"[ERROR] 卸载启动监听任务失败 ({TASK_WATCHER_NAME}): {detail}")
+    return 1
+
+
+def run_create_shortcut(
+    cfg: AppConfig,
+    config_path: Path | None,
+    logger: logging.Logger,
+) -> int:
+    """Create a Desktop shortcut with FlClash's real icon that triggers --launch."""
+    repo_root = Path(__file__).resolve().parent.parent
+    entry_script = _write_entry_script(cfg, config_path, "launch_entry.py", ["--launch"])
+    if not cfg.flclash_exe.is_file():
+        logger.warning("FlClash executable not found at %s; shortcut icon may be blank.", cfg.flclash_exe)
+    shortcut_path = create_desktop_launcher_shortcut(
+        repo_root,
+        cfg.flclash_exe,
+        entry_script=entry_script,
+    )
+    print(f"[OK] 已创建桌面启动快捷方式: {shortcut_path}")
+    return 0
+
+
+def run_launch(cfg: AppConfig, logger: logging.Logger) -> int:
+    """Mode A launcher: update (if needed/outside cooldown) then launch FlClash; offline-safe."""
+    if is_flclash_running():
+        healthy = check_proxy_health(
+            mixed_port=cfg.mixed_port,
+            url=cfg.health_check_url,
+            timeout=cfg.health_check_timeout,
+            retries=cfg.health_check_retries,
+        )
+        if healthy:
+            logger.info("FlClash is already running and healthy; focusing existing window.")
+            launch_flclash_only(cfg.flclash_exe)
+            return 0
+        logger.warning("FlClash is already running but proxy is unhealthy; running recovery update.")
+        return run_update(cfg, force=True, logger=logger)
+
+    try:
+        profile_path = _profile_path(cfg)
+    except RuntimeError as exc:
+        logger.error("Launch update skipped (profile unresolved): %s", exc)
+        notify("FlClash 更新跳过", str(exc))
+        _stamp_self_restart(cfg.state_dir)
+        return 0 if launch_flclash_only(cfg.flclash_exe) is not None else 1
+
+    state = load_state(cfg.state_dir)
+    if profile_path.is_file() and _is_within_cooldown(state, cfg.launch_cooldown_minutes):
+        logger.info(
+            "Launch cooldown active (%d min); launching FlClash directly.",
+            cfg.launch_cooldown_minutes,
+        )
+        _stamp_self_restart(cfg.state_dir)
+        return 0 if launch_flclash_only(cfg.flclash_exe) is not None else 1
+
+    lock_path = cfg.state_dir / "updater.lock"
+    try:
+        lock = SingleInstanceLock(lock_path)
+        lock.__enter__()
+    except RuntimeError as exc:
+        logger.info("Another updater instance is already running (%s); launching FlClash directly.", exc)
+        _stamp_self_restart(cfg.state_dir)
+        return 0 if launch_flclash_only(cfg.flclash_exe) is not None else 1
+    except Exception as exc:
+        logger.warning("Failed to acquire launch lock: %s; launching FlClash directly.", exc)
+        _stamp_self_restart(cfg.state_dir)
+        return 0 if launch_flclash_only(cfg.flclash_exe) is not None else 1
+
+    try:
+        disable_system_proxy()
+        state = load_state(cfg.state_dir)
+        tier1_url = state.get("last_url") or read_current_profile_url(
+            cfg.flclash_data_dir, cfg.profile_id
+        )
+
+        chosen_url: str | None = None
+        chosen_result: FetchResult | None = None
+
+        # Tier 1: Fast direct fetch; if valid YAML is returned, use it directly without browser.
+        if tier1_url:
+            logger.info("Launch Tier 1: Trying last known URL %s", redact_url(tier1_url))
+            try:
+                res = _fetch_profile(cfg, tier1_url)
+                chosen_url = tier1_url
+                chosen_result = res
+                logger.info(
+                    "Launch Tier 1 succeeded (%d proxies, sha256=%s).",
+                    res.proxy_count,
+                    res.sha256[:12],
+                )
+            except Exception as exc:
+                logger.warning("Launch Tier 1 failed: %s", exc)
+        else:
+            logger.info("Launch Tier 1 skipped: no cached or FlClash database subscription URL found.")
+
+        # Tier 2: Isolated browser fallback only if Tier 1 failed or URL is unavailable.
+        if chosen_result is None and not _is_example_tutorial_url(cfg.tutorial_url):
+            logger.info("Launch Tier 2: Extracting subscription URL via browser fallback.")
+            browser_profile_dir = cfg.state_dir / "browser-profile"
+            try:
+                tier2_url = extract_subscription_url_via_browser(
+                    tutorial_url=cfg.tutorial_url,
+                    profile_dir=browser_profile_dir,
+                    browser_channel=cfg.browser_channel,
+                    login_wait_seconds=cfg.login_wait_seconds,
+                )
+                res = _fetch_profile(cfg, tier2_url)
+                chosen_url = tier2_url
+                chosen_result = res
+                logger.info(
+                    "Launch Tier 2 succeeded (%d proxies, sha256=%s).",
+                    res.proxy_count,
+                    res.sha256[:12],
+                )
+            except Exception as exc:
+                logger.error("Launch Tier 2 failed: %s", exc)
+
+        if chosen_result is not None and chosen_url is not None:
+            backup_dir = cfg.state_dir / "backups"
+            backup_path = backup_profile(profile_path, backup_dir, keep=cfg.backup_keep)
+            atomic_write_profile(profile_path, chosen_result.raw_bytes)
+            logger.info(
+                "Launch wrote profile atomically (%d bytes, backup=%s).",
+                len(chosen_result.raw_bytes),
+                backup_path.name if backup_path else "none",
+            )
+            state["last_url"] = chosen_url
+            state["last_sha256"] = chosen_result.sha256
+            state["last_updated_at"] = _utc_now_iso()
+            state["last_proxy_count"] = chosen_result.proxy_count
+            state["last_self_restart_ts"] = time.time()
+            save_state(cfg.state_dir, state)
+            notify(
+                "FlClash 启动前已更新",
+                f"共 {chosen_result.proxy_count} 个节点，正在启动 FlClash。",
+            )
+        else:
+            logger.warning("Launch update failed; starting FlClash anyway (offline safety).")
+            notify(
+                "FlClash 更新失败（离线保护）",
+                "未能获取最新订阅，仍将使用现有配置启动 FlClash。",
+            )
+            _stamp_self_restart(cfg.state_dir)
+    except Exception as exc:
+        logger.exception("Unexpected error during launch update: %s; still launching FlClash.", exc)
+        notify(
+            "FlClash 更新异常（离线保护）",
+            "启动前检查发生异常，仍将直接启动 FlClash。",
+        )
+        _stamp_self_restart(cfg.state_dir)
+    finally:
+        lock.__exit__(None, None, None)
+
+    pid = launch_flclash_only(cfg.flclash_exe)
+    _stamp_self_restart(cfg.state_dir)
+    return 0 if pid is not None else 1
+
+
+def run_watch(
+    cfg: AppConfig,
+    logger: logging.Logger,
+    max_iterations: int | None = None,
+) -> int:
+    """Mode B lightweight background watcher: detect fresh FlClash launches and auto-update."""
+    lock_path = cfg.state_dir / "watcher.lock"
+    try:
+        lock = SingleInstanceLock(lock_path)
+        lock.__enter__()
+    except RuntimeError as exc:
+        logger.info("Another watcher instance is already running (%s); exiting.", exc)
+        return 0
+    except Exception as exc:
+        logger.error("Failed to acquire watcher lock: %s", exc)
+        return 1
+
+    logger.info(
+        "Watcher started (poll=%.1fs, grace=%.1fs, new_day=%s).",
+        cfg.watch_poll_seconds,
+        cfg.watch_startup_grace_seconds,
+        cfg.watch_update_on_new_day,
+    )
+    try:
+        prev_pids = get_flclash_pids()
+        if prev_pids:
+            logger.info("FlClash is already running at watcher startup (pids=%s); ignoring.", sorted(prev_pids))
+
+        iteration = 0
+        while max_iterations is None or iteration < max_iterations:
+            iteration += 1
+            curr_pids = get_flclash_pids()
+            if not prev_pids and curr_pids:
+                state = load_state(cfg.state_dir)
+                if _is_within_self_restart_window(state, SELF_RESTART_SUPPRESS_SECONDS):
+                    logger.info(
+                        "Ignoring FlClash start (pids=%s): within %.0fs self-restart suppression window.",
+                        sorted(curr_pids),
+                        SELF_RESTART_SUPPRESS_SECONDS,
+                    )
+                else:
+                    logger.info(
+                        "Detected fresh FlClash launch (pids=%s); waiting %.1fs grace period.",
+                        sorted(curr_pids),
+                        cfg.watch_startup_grace_seconds,
+                    )
+                    if cfg.watch_startup_grace_seconds > 0:
+                        time.sleep(cfg.watch_startup_grace_seconds)
+
+                    after_pids = get_flclash_pids()
+                    if not after_pids:
+                        logger.info("FlClash closed during startup grace period; skipping.")
+                    else:
+                        state = load_state(cfg.state_dir)
+                        if _is_within_self_restart_window(state, SELF_RESTART_SUPPRESS_SECONDS):
+                            logger.info(
+                                "Ignoring FlClash launch after grace period: within self-restart suppression window."
+                            )
+                        else:
+                            need_new_day = cfg.watch_update_on_new_day and _is_new_local_day(state)
+                            if need_new_day:
+                                logger.info(
+                                    "New calendar day since last update; triggering update on FlClash launch."
+                                )
+                                run_update(cfg, force=True, logger=logger)
+                            elif not check_proxy_health(
+                                mixed_port=cfg.mixed_port,
+                                url=cfg.health_check_url,
+                                timeout=cfg.health_check_timeout,
+                                retries=cfg.health_check_retries,
+                            ):
+                                logger.warning(
+                                    "Proxy health check failed after FlClash launch; triggering recovery update."
+                                )
+                                run_update(cfg, force=True, logger=logger)
+                            else:
+                                logger.info("FlClash launched and proxy is healthy; no update needed.")
+                    curr_pids = get_flclash_pids()
+
+            prev_pids = curr_pids
+            if max_iterations is not None and iteration >= max_iterations:
+                break
+            time.sleep(cfg.watch_poll_seconds)
+    except KeyboardInterrupt:
+        logger.info("Watcher stopped by keyboard interrupt.")
+    finally:
+        lock.__exit__(None, None, None)
+    return 0
 
 
 def run_check_only(cfg: AppConfig, logger: logging.Logger) -> int:
@@ -407,7 +769,9 @@ def _run_update_locked(cfg: AppConfig, force: bool, logger: logging.Logger) -> i
     )
 
     # Step 7: Restart FlClash & verify proxy health
+    _stamp_self_restart(cfg.state_dir)
     started = start_flclash(cfg.flclash_exe, cfg.mixed_port, wait_timeout=15.0)
+    _stamp_self_restart(cfg.state_dir)
     healthy = started and check_proxy_health(
         mixed_port=cfg.mixed_port,
         url=cfg.health_check_url,
@@ -419,9 +783,11 @@ def _run_update_locked(cfg: AppConfig, force: bool, logger: logging.Logger) -> i
         logger.error("Post-restart health check failed (started=%s).", started)
         if backup_path is not None:
             logger.warning("Rolling back profile from backup: %s", backup_path)
+            _stamp_self_restart(cfg.state_dir)
             rolled_back = rollback_profile(
                 profile_path, backup_path, cfg.flclash_exe, cfg.mixed_port
             )
+            _stamp_self_restart(cfg.state_dir)
             logger.info("Rollback completed (restarted=%s).", rolled_back)
         notify(
             "FlClash 更新回滚",
@@ -434,6 +800,7 @@ def _run_update_locked(cfg: AppConfig, force: bool, logger: logging.Logger) -> i
     state["last_sha256"] = chosen_result.sha256
     state["last_updated_at"] = _utc_now_iso()
     state["last_proxy_count"] = chosen_result.proxy_count
+    state["last_self_restart_ts"] = time.time()
     save_state(cfg.state_dir, state)
 
     pref_note = ""
@@ -488,6 +855,31 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Remove registered Windows Task Scheduler tasks.",
     )
+    mode.add_argument(
+        "--launch",
+        action="store_true",
+        help="Update profile (respecting launch cooldown) and then launch FlClash.",
+    )
+    mode.add_argument(
+        "--create-shortcut",
+        action="store_true",
+        help="Create a Desktop shortcut with FlClash's icon pointing to --launch.",
+    )
+    mode.add_argument(
+        "--watch",
+        action="store_true",
+        help="Watch for fresh FlClash launches in the background and auto-update.",
+    )
+    mode.add_argument(
+        "--install-watcher",
+        action="store_true",
+        help="Register logon Task Scheduler entry for the background process watcher.",
+    )
+    mode.add_argument(
+        "--uninstall-watcher",
+        action="store_true",
+        help="Remove the background process watcher scheduled task.",
+    )
     parser.add_argument(
         "--config",
         type=Path,
@@ -519,6 +911,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             return install_tasks(cfg, config_path, logger)
         if args.uninstall_task:
             return uninstall_tasks(logger)
+        if args.launch:
+            return run_launch(cfg, logger)
+        if args.create_shortcut:
+            return run_create_shortcut(cfg, config_path, logger)
+        if args.watch:
+            return run_watch(cfg, logger)
+        if args.install_watcher:
+            return install_watcher(cfg, config_path, logger)
+        if args.uninstall_watcher:
+            return uninstall_watcher(logger)
         return run_update(cfg, force=args.force, logger=logger)
     except Exception as exc:
         logger.exception("Unhandled error: %s", exc)
