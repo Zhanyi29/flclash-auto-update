@@ -702,22 +702,82 @@ class TestWatcherTasksAndCli(unittest.TestCase):
 
 class TestNewBatScripts(unittest.TestCase):
     def test_bat_scripts_encoding_crlf_and_chcp(self) -> None:
-        scripts_dir = Path(__file__).resolve().parent.parent / "scripts"
+        repo_root = Path(__file__).resolve().parent.parent
         expected = {
-            "创建桌面启动快捷方式.bat": "--create-shortcut",
-            "安装启动监听.bat": "--install-watcher",
-            "卸载启动监听.bat": "--uninstall-watcher",
+            "管理工具.bat": (
+                'pushd "%~dp0"',
+                repo_root,
+                [
+                    "--setup-login --verbose",
+                    "--force --verbose",
+                    "--check-only --verbose",
+                    "--create-shortcut --verbose",
+                    "--install-watcher --verbose",
+                    "--uninstall-watcher --verbose",
+                    "--install-task --verbose",
+                    "--uninstall-task --verbose",
+                ],
+            ),
+            "scripts/01_首次登录绑定.bat": (
+                'pushd "%~dp0.."',
+                repo_root,
+                ["--setup-login --verbose"],
+            ),
+            "scripts/02_一键更新梯子.bat": (
+                'pushd "%~dp0.."',
+                repo_root,
+                ["--force --verbose"],
+            ),
+            "scripts/03_创建桌面启动快捷方式.bat": (
+                'pushd "%~dp0.."',
+                repo_root,
+                ["--create-shortcut --verbose"],
+            ),
+            "scripts/advanced/安装启动监听.bat": (
+                'pushd "%~dp0..\\.."',
+                repo_root,
+                ["--install-watcher --verbose"],
+            ),
+            "scripts/advanced/卸载启动监听.bat": (
+                'pushd "%~dp0..\\.."',
+                repo_root,
+                ["--uninstall-watcher --verbose"],
+            ),
+            "scripts/advanced/安装定时任务.bat": (
+                'pushd "%~dp0..\\.."',
+                repo_root,
+                ["--install-task --verbose"],
+            ),
+            "scripts/advanced/卸载定时任务.bat": (
+                'pushd "%~dp0..\\.."',
+                repo_root,
+                ["--uninstall-task --verbose"],
+            ),
         }
-        for filename, flag in expected.items():
-            path = scripts_dir / filename
+
+        actual_bats = {
+            p.relative_to(repo_root).as_posix() for p in repo_root.rglob("*.bat")
+        }
+        self.assertEqual(actual_bats, set(expected.keys()))
+
+        for rel_path, (pushd_line, expected_root, flags) in expected.items():
+            path = repo_root / rel_path
             self.assertTrue(path.is_file(), f"Missing {path}")
             raw = path.read_bytes()
-            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"{filename} has UTF-8 BOM")
-            self.assertIn(b"\r\n", raw, f"{filename} missing CRLF")
-            self.assertNotIn(b"\n", raw.replace(b"\r\n", b""), f"{filename} has bare LF")
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"{rel_path} has UTF-8 BOM")
+            self.assertIn(b"\r\n", raw, f"{rel_path} missing CRLF")
+            self.assertNotIn(b"\n", raw.replace(b"\r\n", b""), f"{rel_path} has bare LF")
             text = raw.decode("utf-8")
-            self.assertIn("chcp 65001 >nul", text, f"{filename} missing chcp 65001 >nul")
-            self.assertIn(flag, text, f"{filename} missing {flag}")
+            self.assertIn("chcp 65001 >nul", text, f"{rel_path} missing chcp 65001 >nul")
+            self.assertIn(pushd_line, text, f"{rel_path} missing {pushd_line}")
+
+            # Verify pushd relative expression resolves to repository root.
+            rel_expr = pushd_line.split('"%~dp0', 1)[1].rstrip('"')
+            resolved = (path.parent / rel_expr).resolve() if rel_expr else path.parent.resolve()
+            self.assertEqual(resolved, expected_root.resolve(), f"{rel_path} pushd resolves to {resolved}")
+
+            for flag in flags:
+                self.assertIn(flag, text, f"{rel_path} missing {flag}")
 
 
 if __name__ == "__main__":

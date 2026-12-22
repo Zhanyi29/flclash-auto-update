@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 setlocal
-pushd "%~dp0.."
+pushd "%~dp0..\.."
 python -m flclash_auto_update --install-watcher --verbose
 set "EXIT_CODE=%ERRORLEVEL%"
 popd

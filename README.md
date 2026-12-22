@@ -62,6 +62,8 @@ flowchart TD
 
 ## 快速开始
 
+> **最省心用法**：完成下面第 1～3 步后，直接双击根目录的 **`管理工具.bat`**，即可在同一个窗口里按编号完成登录绑定、手动更新、健康检查、创建桌面快捷方式和安装/卸载自动化任务。
+
 ### 1. 安装依赖
 
 需要 **Windows 10/11** 与 **Python 3.10+**。
@@ -114,7 +116,7 @@ Copy-Item config.example.json config.json
 
 ### 4. 首次登录绑定
 
-双击运行 `scripts\首次登录绑定.bat`（或执行 `python -m flclash_auto_update --setup-login --verbose`）：
+双击运行 `管理工具.bat` 选择 **`[1]`**，或直接双击 `scripts\01_首次登录绑定.bat`（也可执行 `python -m flclash_auto_update --setup-login --verbose`）：
 
 - 会启动本机**未修改的原版 Microsoft Edge / Google Chrome**（使用独立隔离的 `--user-data-dir` 目录，不带任何自动化标记）打开 `tutorial_url`，确保 Cloudflare Turnstile 等人工验证可以正常通过；
 - 请手动登录（**务必勾选“记住我”**），完成人机验证并确认已进入 FlClash 教程页；
@@ -124,19 +126,19 @@ Copy-Item config.example.json config.json
 
 ### 5. 手动测试一键更新
 
-双击运行 `scripts\一键更新梯子.bat`（或执行 `python -m flclash_auto_update --force --verbose`），确认：
+双击运行 `管理工具.bat` 选择 **`[2]`**，或直接双击 `scripts\02_一键更新梯子.bat`（也可执行 `python -m flclash_auto_update --force --verbose`），确认：
 
 - 日志显示校验通过、原子写入、重启 FlClash 及健康检查 OK；
 - 收到 Windows 更新成功 Toast 通知。
 
 ### 6. 注册 Windows 定时任务（可选）
 
-双击运行 `scripts\安装定时任务.bat`（无需管理员权限），会自动创建两个当前用户的任务计划：
+双击运行 `管理工具.bat` 选择 **`[7]`**，或直接双击 `scripts\advanced\安装定时任务.bat`（无需管理员权限），会自动创建两个当前用户的任务计划：
 
 - `FlClashAutoUpdate_Logon`：登录后延迟 45 秒执行一次健康检查（仅异常时自动恢复）。
 - `FlClashAutoUpdate_Daily`：每天在 `daily_schedule_time`（默认 `09:00`）执行一次。
 
-如需取消，双击运行 `scripts\卸载定时任务.bat`。
+如需取消，双击运行 `管理工具.bat` 选择 **`[8]`** 或 `scripts\advanced\卸载定时任务.bat`。
 
 ---
 
@@ -148,7 +150,7 @@ Copy-Item config.example.json config.json
 
 **零后台常驻**，双击带有 FlClash 原版图标的桌面快捷方式 `FlClash (自动更新)`：
 
-1. 双击运行 `scripts\创建桌面启动快捷方式.bat`（或执行 `python -m flclash_auto_update --create-shortcut`）。
+1. 双击运行 `管理工具.bat` 选择 **`[4]`**，或直接双击 `scripts\03_创建桌面启动快捷方式.bat`（也可执行 `python -m flclash_auto_update --create-shortcut`）。
 2. 之后用桌面上的 **`FlClash (自动更新)`** 图标启动 FlClash（使用 `pythonw.exe` 无黑框运行）。
 3. 启动行为：
    - **FlClash 未运行**：
@@ -161,7 +163,7 @@ Copy-Item config.example.json config.json
 
 即使你习惯直接点击**原版 FlClash 图标**（或开始菜单/任务栏固定图标）也能自动触发，无需管理员权限：
 
-1. 双击运行 `scripts\安装启动监听.bat`（或执行 `python -m flclash_auto_update --install-watcher`），注册当前用户的 `FlClashAutoUpdate_Watcher` 登录启动任务（延迟 15 秒启动，使用 `pythonw.exe` 无黑框运行）。
+1. 双击运行 `管理工具.bat` 选择 **`[5]`**，或直接双击 `scripts\advanced\安装启动监听.bat`（也可执行 `python -m flclash_auto_update --install-watcher`），注册当前用户的 `FlClashAutoUpdate_Watcher` 登录启动任务（延迟 15 秒启动，使用 `pythonw.exe` 无黑框运行）。
 2. 工作原理：
    - 使用 Windows `Toolhelp32` API（`CreateToolhelp32Snapshot`）每 `watch_poll_seconds`（默认 `3.0` 秒）零闪烁检测 `FlClash.exe` 进程集合。
    - 仅当检测到“从无到有”的新启动事件（忽略监听器启动前已运行的实例），等待 `watch_startup_grace_seconds`（默认 `8.0` 秒）让内核完成初始化。
@@ -169,11 +171,50 @@ Copy-Item config.example.json config.json
      - `watch_update_on_new_day` 为 `true` 且距离上次更新已跨过本地自然日；
      - 代理健康检查失败。
    - 否则静默不做任何操作，零打扰。
-3. 如需卸载，双击运行 `scripts\卸载启动监听.bat`（或执行 `python -m flclash_auto_update --uninstall-watcher`）。
+3. 如需卸载，双击运行 `管理工具.bat` 选择 **`[6]`**，或直接双击 `scripts\advanced\卸载启动监听.bat`（也可执行 `python -m flclash_auto_update --uninstall-watcher`）。
 
 ### 防死循环保护（Anti-Loop Guard）
 
 脚本每次通过 `run_update` / `run_launch` 自行重启（或回滚）FlClash 前后，都会向 `state.json` 写入时间戳 `last_self_restart_ts`。进程监听器检测到新启动事件时，若距离上次脚本自重启不足 **60 秒**，会自动忽略该事件，彻底杜绝无限重启循环。
+
+---
+
+## 目录结构
+
+```text
+flclash-auto-update/
+├── 管理工具.bat                         # 一站式交互菜单入口（推荐）
+├── config.example.json                  # 配置示例（复制为 config.json 使用，后者已忽略）
+├── pyproject.toml
+├── requirements.txt
+├── LICENSE
+├── README.md
+├── scripts/
+│   ├── 01_首次登录绑定.bat              # 步骤 1：打开原版浏览器完成首次登录
+│   ├── 02_一键更新梯子.bat              # 步骤 2：强制立即更新一次
+│   ├── 03_创建桌面启动快捷方式.bat      # 步骤 3：生成桌面 FlClash (自动更新) 快捷方式
+│   └── advanced/                        # 进阶后台自动化任务（按需安装/卸载）
+│       ├── 安装启动监听.bat
+│       ├── 卸载启动监听.bat
+│       ├── 安装定时任务.bat
+│       └── 卸载定时任务.bat
+├── flclash_auto_update/
+│   ├── __init__.py
+│   ├── __main__.py
+│   ├── browser_auth.py
+│   ├── cli.py
+│   ├── config.py
+│   ├── fetcher.py
+│   ├── flclash_ctl.py
+│   └── notifier.py
+└── tests/
+    ├── __init__.py
+    ├── test_cli_and_browser.py
+    ├── test_config.py
+    ├── test_fetcher.py
+    ├── test_flclash_ctl.py
+    └── test_launch_and_watch.py
+```
 
 ---
 
