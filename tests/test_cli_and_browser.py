@@ -67,13 +67,16 @@ class _FakePage:
         return self._html
 
 
-def _make_fetch_result(payload: bytes, proxy_count: int = 5) -> FetchResult:
+def _make_fetch_result(
+    payload: bytes, proxy_count: int = 5, selected_node: str | None = None
+) -> FetchResult:
     return FetchResult(
         raw_bytes=payload,
         sha256=hashlib.sha256(payload).hexdigest(),
         proxy_count=proxy_count,
         matched_preferred_nodes=["JP-01"],
         reordered=True,
+        selected_node=selected_node,
     )
 
 
@@ -1027,6 +1030,90 @@ class TestCliWorkflows(unittest.TestCase):
         self.assertIn("--setup-login", out)
         self.assertIn("--install-task", out)
         self.assertIn("--uninstall-task", out)
+
+    def test_fetch_profile_passes_auto_select_node_patterns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._make_cfg(Path(tmp))
+            cfg.auto_select_node_patterns = ["美国.*优化", "美国"]
+            with mock.patch(
+                "flclash_auto_update.cli.fetch_and_validate_profile",
+                return_value=_make_fetch_result(b"ok", selected_node="US-Opt-01"),
+            ) as m_fv:
+                cli._fetch_profile(cfg, "https://sub.example.test/link/v1")
+            self.assertEqual(
+                m_fv.call_args.kwargs["auto_select_node_patterns"],
+                ["美国.*优化", "美国"],
+            )
+
+    def test_run_update_auto_selects_node_and_passes_db_backup_on_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._make_cfg(root)
+            cfg.preferred_group = "🔰国外流量"
+            cfg.auto_select_preferred_node = True
+            cfg.profile_path.write_bytes(b"old-profile")
+            (cfg.flclash_data_dir / "database.sqlite").write_bytes(b"db-before")
+            save_state(cfg.state_dir, {"last_url": "https://sub.example.test/link/v1"})
+            new_res = _make_fetch_result(b"new-yaml", selected_node="美国-BGP-01【优化】")
+            fake_db_backup = cfg.backup_dir / "database_test.sqlite"
+
+            with mock.patch("flclash_auto_update.cli.stop_flclash"), mock.patch(
+                "flclash_auto_update.cli._fetch_profile", return_value=new_res
+            ), mock.patch(
+                "flclash_auto_update.cli.backup_database", return_value=fake_db_backup
+            ) as m_db_bak, mock.patch(
+                "flclash_auto_update.cli.set_profile_selected_node", return_value=True
+            ) as m_set_node, mock.patch(
+                "flclash_auto_update.cli.start_flclash", return_value=True
+            ), mock.patch(
+                "flclash_auto_update.cli.check_proxy_health", return_value=False
+            ), mock.patch(
+                "flclash_auto_update.cli.rollback_profile", return_value=True
+            ) as m_rollback, mock.patch(
+                "flclash_auto_update.cli.notify"
+            ):
+                rc = cli._run_update_locked(cfg, force=True, logger=self._null_logger())
+
+            self.assertEqual(rc, 1)
+            m_db_bak.assert_called_once_with(
+                cfg.flclash_data_dir, cfg.backup_dir, keep=cfg.backup_keep
+            )
+            m_set_node.assert_called_once_with(
+                cfg.flclash_data_dir,
+                cfg.profile_id,
+                "🔰国外流量",
+                "美国-BGP-01【优化】",
+            )
+            m_rollback.assert_called_once()
+            self.assertEqual(m_rollback.call_args.kwargs["db_backup_path"], fake_db_backup)
+            self.assertEqual(m_rollback.call_args.kwargs["data_dir"], cfg.flclash_data_dir)
+
+    def test_run_update_skips_auto_select_when_disabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._make_cfg(Path(tmp))
+            cfg.auto_select_preferred_node = False
+            cfg.profile_path.write_bytes(b"old-profile")
+            save_state(cfg.state_dir, {"last_url": "https://sub.example.test/link/v1"})
+            new_res = _make_fetch_result(b"new-yaml", selected_node="美国-BGP-01【优化】")
+
+            with mock.patch("flclash_auto_update.cli.stop_flclash"), mock.patch(
+                "flclash_auto_update.cli._fetch_profile", return_value=new_res
+            ), mock.patch(
+                "flclash_auto_update.cli.backup_database"
+            ) as m_db_bak, mock.patch(
+                "flclash_auto_update.cli.set_profile_selected_node"
+            ) as m_set_node, mock.patch(
+                "flclash_auto_update.cli.start_flclash", return_value=True
+            ), mock.patch(
+                "flclash_auto_update.cli.check_proxy_health", return_value=True
+            ), mock.patch(
+                "flclash_auto_update.cli.notify"
+            ):
+                rc = cli._run_update_locked(cfg, force=True, logger=self._null_logger())
+
+            self.assertEqual(rc, 0)
+            m_db_bak.assert_not_called()
+            m_set_node.assert_not_called()
 
 
 if __name__ == "__main__":

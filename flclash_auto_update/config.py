@@ -69,6 +69,8 @@ class AppConfig:
         default_factory=lambda: list(DEFAULT_PREFERRED_PATTERNS)
     )
     reorder_preferred_nodes: bool = True
+    auto_select_preferred_node: bool = True
+    auto_select_node_patterns: list[str] = field(default_factory=list)
     browser_channel: str = "auto"
     login_wait_seconds: int = 180
     backup_keep: int = 5
@@ -375,6 +377,14 @@ def load_config(config_path: Path | None = None) -> AppConfig:
     else:
         preferred_node_patterns = list(DEFAULT_PREFERRED_PATTERNS)
 
+    raw_select_patterns = data.get("auto_select_node_patterns")
+    if isinstance(raw_select_patterns, list):
+        auto_select_node_patterns = [
+            str(p) for p in raw_select_patterns if str(p).strip()
+        ]
+    else:
+        auto_select_node_patterns = []
+
     return AppConfig(
         tutorial_url=str(data.get("tutorial_url") or "").strip(),
         flclash_exe=flclash_exe,
@@ -389,6 +399,8 @@ def load_config(config_path: Path | None = None) -> AppConfig:
         preferred_group=str(data.get("preferred_group", DEFAULT_PREFERRED_GROUP)),
         preferred_node_patterns=preferred_node_patterns,
         reorder_preferred_nodes=bool(data.get("reorder_preferred_nodes", True)),
+        auto_select_preferred_node=bool(data.get("auto_select_preferred_node", True)),
+        auto_select_node_patterns=auto_select_node_patterns,
         browser_channel=str(data.get("browser_channel") or "auto").strip(),
         login_wait_seconds=max(10, int(data.get("login_wait_seconds", 180))),
         backup_keep=max(1, int(data.get("backup_keep", 5))),

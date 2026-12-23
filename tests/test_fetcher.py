@@ -10,6 +10,7 @@ import httpx
 import yaml
 
 from flclash_auto_update.fetcher import (
+    _match_preferred_nodes,
     extract_subscription_url_from_uri,
     fetch_and_validate_profile,
 )
@@ -221,6 +222,119 @@ class TestFetcher(unittest.TestCase):
     def test_fetch_rejects_invalid_url_scheme(self) -> None:
         with self.assertRaises(ValueError):
             fetch_and_validate_profile("ftp://sub.example.test/a")
+
+    def test_tiered_regex_and_natural_sorting_with_dedup(self) -> None:
+        proxies = [
+            "新加坡-01",
+            "德国-BGP-01【优化】",
+            "香港-BGP-家庭宽带-05",
+            "Pro-日本-BGP-10",
+            "香港-BGP-家庭宽带-02",
+            "美国-BGP-05【优化】",
+            "Pro-香港-家庭宽带-02",
+            "Pro-日本-BGP-02",
+            "美国-BGP-01【优化】",
+            "Pro-香港-家庭宽带-01",
+            "美国-BGP-09【优化】",
+            "香港-BGP-家庭宽带-01",
+            "美国-BGP-02【优化】",
+            "Pro-日本-BGP-01",
+            "台湾-01",
+        ]
+        patterns = [
+            "美国.*优化",
+            "Pro.*日本",
+            "Pro.*香港.*(?:家庭宽带|家宽)",
+            "香港.*(?:家庭宽带|家宽)",
+        ]
+        expected_front = [
+            "美国-BGP-01【优化】",
+            "美国-BGP-02【优化】",
+            "美国-BGP-05【优化】",
+            "美国-BGP-09【优化】",
+            "Pro-日本-BGP-01",
+            "Pro-日本-BGP-02",
+            "Pro-日本-BGP-10",
+            "Pro-香港-家庭宽带-01",
+            "Pro-香港-家庭宽带-02",
+            "香港-BGP-家庭宽带-01",
+            "香港-BGP-家庭宽带-02",
+            "香港-BGP-家庭宽带-05",
+        ]
+        matched = _match_preferred_nodes(proxies, patterns)
+        self.assertEqual(matched, expected_front)
+        self.assertNotIn("德国-BGP-01【优化】", matched)
+        self.assertEqual(len(matched), len(set(matched)))
+
+        payload = _make_yaml(proxies, group_name="🔰国外流量", group_type="select")
+        with mock.patch(
+            "flclash_auto_update.fetcher._http_get",
+            return_value=_fake_response(payload),
+        ):
+            res = fetch_and_validate_profile(
+                url="https://sub.example.test/link/tiered",
+                preferred_group="🔰国外流量",
+                preferred_node_patterns=patterns,
+                reorder_preferred_nodes=True,
+                auto_select_node_patterns=["美国.*优化", "美国"],
+            )
+        self.assertTrue(res.reordered)
+        self.assertEqual(res.selected_node, "美国-BGP-01【优化】")
+        reloaded = yaml.safe_load(res.raw_bytes.decode("utf-8"))
+        group_proxies = reloaded["proxy-groups"][0]["proxies"]
+        self.assertEqual(group_proxies[: len(expected_front)], expected_front)
+        self.assertEqual(
+            group_proxies[len(expected_front) :],
+            ["新加坡-01", "德国-BGP-01【优化】", "台湾-01"],
+        )
+
+    def test_invalid_regex_falls_back_to_case_insensitive_substring(self) -> None:
+        proxies = ["US-[raw]-02", "US-[RAW]-01", "JP-01"]
+        matched = _match_preferred_nodes(proxies, ["[raw]"])
+        self.assertEqual(matched, ["US-[RAW]-01", "US-[raw]-02"])
+
+    def test_selected_node_fallback_and_no_match(self) -> None:
+        proxies = ["JP-02", "JP-01", "SG-01"]
+        payload = _make_yaml(proxies, group_name="🔰国外流量", group_type="select")
+
+        # Empty / whitespace auto_select_node_patterns falls back to matched_preferred_nodes[0]
+        with mock.patch(
+            "flclash_auto_update.fetcher._http_get",
+            return_value=_fake_response(payload),
+        ):
+            res_fallback = fetch_and_validate_profile(
+                url="https://sub.example.test/link/demo",
+                preferred_group="🔰国外流量",
+                preferred_node_patterns=["JP"],
+                auto_select_node_patterns=["  ", ""],
+            )
+        self.assertEqual(res_fallback.selected_node, "JP-01")
+
+        # Non-empty auto_select_node_patterns that matches nothing yields None (no silent fallback)
+        with mock.patch(
+            "flclash_auto_update.fetcher._http_get",
+            return_value=_fake_response(payload),
+        ):
+            res_none = fetch_and_validate_profile(
+                url="https://sub.example.test/link/demo",
+                preferred_group="🔰国外流量",
+                preferred_node_patterns=["JP"],
+                auto_select_node_patterns=["美国.*优化"],
+            )
+        self.assertIsNone(res_none.selected_node)
+
+        # No preferred matches and no select patterns yields None
+        with mock.patch(
+            "flclash_auto_update.fetcher._http_get",
+            return_value=_fake_response(payload),
+        ):
+            res_empty = fetch_and_validate_profile(
+                url="https://sub.example.test/link/demo",
+                preferred_group="🔰国外流量",
+                preferred_node_patterns=["NONEXISTENT"],
+                auto_select_node_patterns=[],
+            )
+        self.assertIsNone(res_empty.selected_node)
 
 
 if __name__ == "__main__":

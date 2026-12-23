@@ -11,12 +11,18 @@
   "allow_insecure_ip_tls": false,
   "preferred_group": "🔰国外流量",
   "preferred_node_patterns": [
-    "Pro-日本-BGP-01",
-    "Pro-日本-BGP",
-    "日本",
-    "JP"
+    "美国.*优化",
+    "Pro.*日本",
+    "Pro.*香港.*(?:家庭宽带|家宽)",
+    "香港.*(?:家庭宽带|家宽)"
   ],
   "reorder_preferred_nodes": true,
+  "auto_select_preferred_node": true,
+  "auto_select_node_patterns": [
+    "美国.*优化",
+    "美国",
+    "US"
+  ],
   "browser_channel": "auto",
   "login_wait_seconds": 180,
   "backup_keep": 5,

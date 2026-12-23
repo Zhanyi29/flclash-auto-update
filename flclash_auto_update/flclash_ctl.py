@@ -6,10 +6,12 @@ import base64
 import csv
 import ctypes
 import io
+import json
 import logging
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -93,6 +95,7 @@ def _is_process_running(image_name: str) -> bool:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=5,
             check=False,
             creationflags=creationflags,
@@ -333,6 +336,151 @@ def backup_profile(
     return backup_path
 
 
+def backup_database(
+    data_dir: Path, backup_dir: Path, keep: int = 5
+) -> Path | None:
+    """Copy FlClash database.sqlite to backup_dir with timestamp and prune old backups."""
+    src = Path(data_dir) / "database.sqlite"
+    if not src.is_file():
+        return None
+
+    dst_dir = Path(backup_dir)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    backup_path = dst_dir / f"{src.stem}_{timestamp}{src.suffix}"
+    shutil.copy2(src, backup_path)
+
+    prefix = f"{src.stem}_"
+    backups = sorted(
+        (
+            p
+            for p in dst_dir.iterdir()
+            if p.is_file() and p.name.startswith(prefix) and p.suffix == src.suffix
+        ),
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    max_keep = max(0, int(keep))
+    for old_backup in backups[max_keep:]:
+        try:
+            old_backup.unlink()
+        except OSError as exc:
+            logger.debug("Failed to prune old database backup %s: %s", old_backup, exc)
+
+    logger.info("Backed up database to %s", backup_path)
+    return backup_path
+
+
+def set_profile_selected_node(
+    data_dir: Path, profile_id: str, group_name: str, node_name: str
+) -> bool:
+    """Safely update profiles.selected_map in database.sqlite while FlClash is stopped."""
+    pid_str = str(profile_id or "").strip()
+    if not pid_str or not group_name or not node_name:
+        logger.warning(
+            "Skipping selected_map update: missing profile_id, group_name, or node_name."
+        )
+        return False
+
+    if is_flclash_running():
+        logger.warning(
+            "Refusing to modify database.sqlite selected_map while FlClash is running."
+        )
+        return False
+
+    db_path = Path(data_dir) / "database.sqlite"
+    if not db_path.is_file():
+        logger.warning("Skipping selected_map update: database not found at %s", db_path)
+        return False
+
+    conn: sqlite3.Connection | None = None
+    in_tx = False
+    try:
+        conn = sqlite3.connect(db_path, timeout=5.0, isolation_level=None)
+        conn.execute("BEGIN IMMEDIATE")
+        in_tx = True
+
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(profiles)").fetchall()}
+        if "id" not in columns or "selected_map" not in columns:
+            conn.execute("ROLLBACK")
+            in_tx = False
+            logger.warning(
+                "Skipping selected_map update: profiles table missing required columns."
+            )
+            return False
+
+        try:
+            pid_val: int | str = int(pid_str)
+        except ValueError:
+            pid_val = pid_str
+
+        row = conn.execute(
+            "SELECT id, selected_map FROM profiles WHERE id = ? LIMIT 1",
+            (pid_val,),
+        ).fetchone()
+        if row is None and isinstance(pid_val, int):
+            row = conn.execute(
+                "SELECT id, selected_map FROM profiles WHERE CAST(id AS TEXT) = ? LIMIT 1",
+                (pid_str,),
+            ).fetchone()
+
+        if row is None:
+            conn.execute("ROLLBACK")
+            in_tx = False
+            logger.warning(
+                "Skipping selected_map update: profile id '%s' not found in database.",
+                pid_str,
+            )
+            return False
+
+        row_id, raw_selected_map = row
+        selected_map: dict[str, Any] = {}
+        if raw_selected_map is not None:
+            if isinstance(raw_selected_map, str):
+                stripped = raw_selected_map.strip()
+                if stripped:
+                    parsed = json.loads(stripped)
+                    if not isinstance(parsed, dict):
+                        conn.execute("ROLLBACK")
+                        in_tx = False
+                        logger.warning(
+                            "Skipping selected_map update: existing JSON is not an object."
+                        )
+                        return False
+                    selected_map = parsed
+            else:
+                conn.execute("ROLLBACK")
+                in_tx = False
+                logger.warning(
+                    "Skipping selected_map update: unexpected selected_map type %s.",
+                    type(raw_selected_map).__name__,
+                )
+                return False
+
+        selected_map[group_name] = node_name
+        updated_json = json.dumps(
+            selected_map, ensure_ascii=False, separators=(",", ":")
+        )
+        conn.execute(
+            "UPDATE profiles SET selected_map = ? WHERE id = ?",
+            (updated_json, row_id),
+        )
+        conn.execute("COMMIT")
+        in_tx = False
+        return True
+    except (sqlite3.Error, json.JSONDecodeError, OSError) as exc:
+        if conn is not None and in_tx:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        logger.warning("Failed to update selected_map in %s: %s", db_path, exc)
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def atomic_write_profile(profile_path: Path, content: bytes) -> None:
     """Atomically write profile YAML bytes using a temp file, fsync, and os.replace."""
     target = Path(profile_path)
@@ -520,9 +668,15 @@ def create_desktop_launcher_shortcut(
 
 
 def rollback_profile(
-    profile_path: Path, backup_path: Path, flclash_exe: Path, mixed_port: int
+    profile_path: Path,
+    backup_path: Path,
+    flclash_exe: Path,
+    mixed_port: int,
+    *,
+    db_backup_path: Path | None = None,
+    data_dir: Path | None = None,
 ) -> bool:
-    """Stop FlClash, restore backup_path atomically, and restart FlClash."""
+    """Stop FlClash, restore backup_path (and optional database backup) atomically, and restart."""
     logger.warning("Rolling back profile %s from %s", profile_path, backup_path)
     stop_flclash()
 
@@ -538,6 +692,18 @@ def rollback_profile(
         logger.error("Failed to restore backup %s: %s", backup, exc)
         disable_system_proxy()
         return False
+
+    if db_backup_path is not None and data_dir is not None:
+        db_backup = Path(db_backup_path)
+        if db_backup.is_file():
+            db_target = Path(data_dir) / "database.sqlite"
+            try:
+                atomic_write_profile(db_target, db_backup.read_bytes())
+                logger.warning("Rolled back database %s from %s", db_target, db_backup)
+            except OSError as exc:
+                logger.error("Failed to restore database backup %s: %s", db_backup, exc)
+        else:
+            logger.warning("Database rollback backup file not found: %s", db_backup)
 
     started = start_flclash(flclash_exe, mixed_port)
     if not started:

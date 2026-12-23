@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sqlite3
 import tempfile
@@ -12,6 +13,7 @@ from unittest import mock
 from flclash_auto_update.config import (
     DEFAULT_HEALTH_CHECK_URL,
     DEFAULT_MIXED_PORT,
+    AppConfig,
     load_config,
     load_state,
     read_current_profile_url,
@@ -227,6 +229,57 @@ class TestConfig(unittest.TestCase):
             # OSError during is_file() -> None
             with mock.patch.object(Path, "is_file", side_effect=OSError("perm denied")):
                 self.assertIsNone(read_flclash_auto_run(data_dir))
+
+    def test_config_example_has_exact_key_parity_with_app_config(self) -> None:
+        example_path = Path(__file__).resolve().parent.parent / "config.example.json"
+        example_data = json.loads(example_path.read_text(encoding="utf-8"))
+        app_config_fields = {f.name for f in dataclasses.fields(AppConfig)}
+        self.assertEqual(set(example_data.keys()), app_config_fields)
+        self.assertTrue(example_data["auto_select_preferred_node"])
+        self.assertIsInstance(example_data["auto_select_node_patterns"], list)
+
+    def test_load_config_auto_select_options_and_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {"APPDATA": str(root / "roaming"), "LOCALAPPDATA": str(root / "local")}
+            with mock.patch.dict("os.environ", env, clear=False), mock.patch(
+                "flclash_auto_update.config._resolve_config_path", return_value=None
+            ), mock.patch(
+                "flclash_auto_update.config._discover_flclash_exe", return_value=None
+            ):
+                default_cfg = load_config(None)
+            self.assertTrue(default_cfg.auto_select_preferred_node)
+            self.assertEqual(default_cfg.auto_select_node_patterns, [])
+
+            cfg_file = root / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "flclash_data_dir": str(root / "clash"),
+                        "state_dir": str(root / "state"),
+                        "auto_select_preferred_node": False,
+                        "auto_select_node_patterns": ["美国.*优化", "  ", "", "US"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            custom_cfg = load_config(cfg_file)
+            self.assertFalse(custom_cfg.auto_select_preferred_node)
+            self.assertEqual(custom_cfg.auto_select_node_patterns, ["美国.*优化", "US"])
+
+            # Non-list value falls back to empty list
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "flclash_data_dir": str(root / "clash"),
+                        "state_dir": str(root / "state"),
+                        "auto_select_node_patterns": "not-a-list",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fallback_cfg = load_config(cfg_file)
+            self.assertEqual(fallback_cfg.auto_select_node_patterns, [])
 
 
 if __name__ == "__main__":

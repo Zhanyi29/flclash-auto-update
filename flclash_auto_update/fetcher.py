@@ -25,6 +25,9 @@ _NOTICE_PATTERN = re.compile(
 )
 
 
+_NATURAL_SPLIT_RE = re.compile(r"(\d+)")
+
+
 @dataclass
 class FetchResult:
     """Result of fetching, validating, and optionally reordering a Clash profile."""
@@ -34,6 +37,7 @@ class FetchResult:
     proxy_count: int
     matched_preferred_nodes: list[str]
     reordered: bool
+    selected_node: str | None = None
 
 
 def extract_subscription_url_from_uri(uri: str) -> str | None:
@@ -111,21 +115,51 @@ def _http_get(
         return client.get(url, headers={"User-Agent": user_agent})
 
 
+def _natural_sort_key(
+    text: str,
+) -> tuple[tuple[tuple[int, int | str], ...], str]:
+    """Build a natural sort key splitting digit runs so 01..09..10 sort numerically."""
+    parts = _NATURAL_SPLIT_RE.split(text)
+    key: list[tuple[int, int | str]] = []
+    for part in parts:
+        if not part:
+            continue
+        if part.isdigit():
+            key.append((0, int(part)))
+        else:
+            key.append((1, part.lower()))
+    return (tuple(key), text)
+
+
 def _match_preferred_nodes(
     proxy_names: list[str], patterns: list[str]
 ) -> list[str]:
+    """Match proxy names by priority tier (regex, case-insensitive) with natural sorting."""
     matched: list[str] = []
     seen: set[str] = set()
     for raw_pattern in patterns:
-        pat = raw_pattern.strip().lower()
+        pat = raw_pattern.strip()
         if not pat:
             continue
+        try:
+            compiled: re.Pattern[str] | None = re.compile(pat, re.IGNORECASE)
+        except re.error:
+            compiled = None
+        pat_lower = pat.lower()
+        tier_matches: list[str] = []
         for name in proxy_names:
             if name in seen:
                 continue
-            if pat in name.lower():
-                matched.append(name)
+            is_match = (
+                bool(compiled.search(name))
+                if compiled is not None
+                else pat_lower in name.lower()
+            )
+            if is_match:
+                tier_matches.append(name)
                 seen.add(name)
+        tier_matches.sort(key=_natural_sort_key)
+        matched.extend(tier_matches)
     return matched
 
 
@@ -172,6 +206,7 @@ def fetch_and_validate_profile(
     preferred_group: str = "",
     preferred_node_patterns: list[str] | None = None,
     reorder_preferred_nodes: bool = True,
+    auto_select_node_patterns: list[str] | None = None,
 ) -> FetchResult:
     """Download a Clash YAML profile directly, validate it, and optionally reorder nodes."""
     if not url or not url.startswith(("http://", "https://")):
@@ -263,6 +298,15 @@ def fetch_and_validate_profile(
     patterns = preferred_node_patterns or []
     matched = _match_preferred_nodes(real_proxy_names, patterns)
 
+    select_patterns = [p for p in (auto_select_node_patterns or []) if p and p.strip()]
+    if select_patterns:
+        select_matches = _match_preferred_nodes(real_proxy_names, select_patterns)
+        selected_node: str | None = select_matches[0] if select_matches else None
+    elif matched:
+        selected_node = matched[0]
+    else:
+        selected_node = None
+
     reordered = False
     output_bytes = raw_bytes
     if reorder_preferred_nodes and preferred_group and matched:
@@ -279,4 +323,5 @@ def fetch_and_validate_profile(
         proxy_count=len(real_proxy_names),
         matched_preferred_nodes=matched,
         reordered=reordered,
+        selected_node=selected_node,
     )

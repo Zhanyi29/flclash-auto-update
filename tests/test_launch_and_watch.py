@@ -24,13 +24,16 @@ from flclash_auto_update.fetcher import FetchResult
 from flclash_auto_update.flclash_ctl import SingleInstanceLock
 
 
-def _make_fetch_result(payload: bytes, proxy_count: int = 4) -> FetchResult:
+def _make_fetch_result(
+    payload: bytes, proxy_count: int = 4, selected_node: str | None = None
+) -> FetchResult:
     return FetchResult(
         raw_bytes=payload,
         sha256=hashlib.sha256(payload).hexdigest(),
         proxy_count=proxy_count,
         matched_preferred_nodes=["JP-01"],
         reordered=True,
+        selected_node=selected_node,
     )
 
 
@@ -360,13 +363,19 @@ class TestRunLaunchModeA(unittest.TestCase):
             cfg.profile_path.write_bytes(b"old-profile")
             save_state(cfg.state_dir, {"last_url": "https://sub.example.test/link/t1"})
             new_bytes = b"proxies:\n  - name: JP-01\n"
-            res = _make_fetch_result(new_bytes, proxy_count=7)
+            res = _make_fetch_result(
+                new_bytes, proxy_count=7, selected_node="美国-BGP-01【优化】"
+            )
 
             with mock.patch.object(cli, "is_flclash_running", return_value=False), mock.patch.object(
                 cli, "disable_system_proxy"
             ) as mock_disable, mock.patch.object(
                 cli, "_fetch_profile", return_value=res
             ) as mock_fetch, mock.patch.object(
+                cli, "backup_database", return_value=cfg.backup_dir / "db_bak.sqlite"
+            ) as mock_db_bak, mock.patch.object(
+                cli, "set_profile_selected_node", return_value=True
+            ) as mock_set_node, mock.patch.object(
                 cli, "extract_subscription_url_via_browser"
             ) as mock_browser, mock.patch.object(
                 cli, "launch_flclash_only", return_value=333
@@ -376,6 +385,15 @@ class TestRunLaunchModeA(unittest.TestCase):
             self.assertEqual(rc, 0)
             mock_disable.assert_called_once()
             mock_fetch.assert_called_once_with(cfg, "https://sub.example.test/link/t1")
+            mock_db_bak.assert_called_once_with(
+                cfg.flclash_data_dir, cfg.backup_dir, keep=cfg.backup_keep
+            )
+            mock_set_node.assert_called_once_with(
+                cfg.flclash_data_dir,
+                cfg.profile_id,
+                cfg.preferred_group,
+                "美国-BGP-01【优化】",
+            )
             mock_browser.assert_not_called()
             self.assertEqual(cfg.profile_path.read_bytes(), new_bytes)
             backups = list((cfg.state_dir / "backups").glob("*.yaml"))

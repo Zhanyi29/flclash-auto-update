@@ -30,6 +30,7 @@ from .fetcher import FetchResult, fetch_and_validate_profile
 from .flclash_ctl import (
     SingleInstanceLock,
     atomic_write_profile,
+    backup_database,
     backup_profile,
     check_proxy_health,
     create_desktop_launcher_shortcut,
@@ -39,6 +40,7 @@ from .flclash_ctl import (
     is_flclash_running,
     launch_flclash_only,
     rollback_profile,
+    set_profile_selected_node,
     start_flclash,
     stop_flclash,
 )
@@ -449,6 +451,7 @@ def run_launch(cfg: AppConfig, logger: logging.Logger) -> int:
                     len(chosen_result.raw_bytes),
                     backup_path.name if backup_path else "none",
                 )
+                _apply_selected_node(cfg, chosen_result, logger)
                 state["last_url"] = chosen_url
                 state["last_sha256"] = chosen_result.sha256
                 state["last_updated_at"] = _utc_now_iso()
@@ -678,7 +681,32 @@ def _fetch_profile(cfg: AppConfig, url: str) -> FetchResult:
         preferred_group=cfg.preferred_group,
         preferred_node_patterns=cfg.preferred_node_patterns,
         reorder_preferred_nodes=cfg.reorder_preferred_nodes,
+        auto_select_node_patterns=cfg.auto_select_node_patterns,
     )
+
+
+def _apply_selected_node(
+    cfg: AppConfig, result: FetchResult, logger: logging.Logger
+) -> tuple[Path | None, str | None]:
+    """Back up database.sqlite and update selected_map while FlClash is stopped."""
+    if not (cfg.auto_select_preferred_node and cfg.preferred_group and result.selected_node):
+        return None, None
+    db_backup = backup_database(
+        cfg.flclash_data_dir, cfg.backup_dir, keep=cfg.backup_keep
+    )
+    if set_profile_selected_node(
+        cfg.flclash_data_dir,
+        cfg.profile_id,
+        cfg.preferred_group,
+        result.selected_node,
+    ):
+        logger.info(
+            "Selected node for group '%s': %s",
+            cfg.preferred_group,
+            result.selected_node,
+        )
+        return db_backup, result.selected_node
+    return db_backup, None
 
 
 def _run_update_locked(cfg: AppConfig, force: bool, logger: logging.Logger) -> int:
@@ -785,6 +813,7 @@ def _run_update_locked(cfg: AppConfig, force: bool, logger: logging.Logger) -> i
         len(chosen_result.raw_bytes),
         backup_path.name if backup_path else "none",
     )
+    db_backup, selected_node_applied = _apply_selected_node(cfg, chosen_result, logger)
 
     # Step 7: Restart FlClash & verify proxy health
     _stamp_self_restart(cfg.state_dir)
@@ -803,7 +832,12 @@ def _run_update_locked(cfg: AppConfig, force: bool, logger: logging.Logger) -> i
             logger.warning("Rolling back profile from backup: %s", backup_path)
             _stamp_self_restart(cfg.state_dir)
             rolled_back = rollback_profile(
-                profile_path, backup_path, cfg.flclash_exe, cfg.mixed_port
+                profile_path,
+                backup_path,
+                cfg.flclash_exe,
+                cfg.mixed_port,
+                db_backup_path=db_backup,
+                data_dir=cfg.flclash_data_dir,
             )
             _stamp_self_restart(cfg.state_dir)
             logger.info("Rollback completed (restarted=%s).", rolled_back)
@@ -828,6 +862,8 @@ def _run_update_locked(cfg: AppConfig, force: bool, logger: logging.Logger) -> i
             pref_note = f"，首选节点置顶：{top_node}"
         else:
             pref_note = f"，匹配节点：{top_node}"
+    if selected_node_applied:
+        pref_note += f"，已自动选择：{selected_node_applied}"
 
     logger.info(
         "Update succeeded: %d proxies, url=%s%s",

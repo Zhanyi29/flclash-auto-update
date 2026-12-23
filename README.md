@@ -55,7 +55,7 @@ flowchart TD
 - **绝不绕过验证码 / Turnstile**：遇到登录跳转或人机验证时，立即停止无头尝试，发出 Windows 通知并启动本机**未修改的原版 Edge/Chrome**（独立 `--user-data-dir`，无自动化标记）交由用户人工完成，**关闭该窗口**后 Playwright 仅读取已保存的会话继续提取订阅链接。
 - **隔离浏览器环境**：使用独立的 `%LOCALAPPDATA%\FlClashAutoUpdate\browser-profile\` 目录与 `--no-proxy-server` 启动参数，不触碰日常主力浏览器数据。
 - **日志脱敏**：`redact_url()` 会自动隐藏订阅 URL 中的敏感查询参数、长路径 token 以及裸 IPv4 地址。
-- **数据库只读访问**：读取 FlClash 的 `database.sqlite` 时严格使用 `mode=ro` 只读 URI，绝不写入 FlClash 内部数据库。
+- **数据库最小化访问**：读取 FlClash 的 `database.sqlite` 时严格使用 `mode=ro` 只读 URI；仅当开启 `auto_select_preferred_node` 且 FlClash 已完全停止时，才会在先备份 `database.sqlite` 的前提下以事务更新目标 Profile 的 `profiles.selected_map`，重启健康检查失败会自动回滚。
 - **Git 友好**：`config.json`、`state.json`、`backups/`、`browser-profile/` 和日志默认全部被 `.gitignore` 忽略。
 
 ---
@@ -94,8 +94,15 @@ Copy-Item config.example.json config.json
 {
   "tutorial_url": "https://your-provider.example.com/user/tutorial?os=Windows&client=Flclash",
   "preferred_group": "🔰国外流量",
-  "preferred_node_patterns": ["Pro-日本-BGP-01", "Pro-日本-BGP", "日本", "JP"],
+  "preferred_node_patterns": [
+    "美国.*优化",
+    "Pro.*日本",
+    "Pro.*香港.*(?:家庭宽带|家宽)",
+    "香港.*(?:家庭宽带|家宽)"
+  ],
   "reorder_preferred_nodes": true,
+  "auto_select_preferred_node": true,
+  "auto_select_node_patterns": ["美国.*优化", "美国", "US"],
   "allow_insecure_ip_tls": false,
   "daily_schedule_time": "09:00",
   "launch_cooldown_minutes": 30,
@@ -106,6 +113,10 @@ Copy-Item config.example.json config.json
 ```
 
 > `flclash_exe`、`flclash_data_dir`、`profile_id`、`mixed_port` 默认会自动发现，无需手动填写。
+>
+> **分级正则排序与自动切节点说明**：
+> - `preferred_node_patterns` 按顺序定义优先级分组（Tier），支持忽略大小写的正则表达式（非法正则自动降级为子串匹配），跨组去重（先命中的优先级更高），且**每个分组内部按数字自然排序**（例如 `01`、`02` … `09`、`10`），确保顺序稳定地置顶到 `preferred_group` 的 `proxies` 列表开头。
+> - `auto_select_preferred_node` 默认为 `true`：每次更新并停止 FlClash 后，会先将 `database.sqlite` 备份到 `backups/`，再按 `auto_select_node_patterns`（留空则取 `preferred_node_patterns` 首个命中节点）通过事务更新当前 Profile 的 `selected_map`；若重启后健康检查失败，`database.sqlite` 会随 YAML 配置一并原子回滚。
 
 ### 3. 调整 2 个 FlClash 设置（重要）
 
