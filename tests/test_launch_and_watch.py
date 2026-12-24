@@ -826,7 +826,7 @@ class TestNewBatScripts(unittest.TestCase):
             self.assertIn(pushd_line, text, f"{rel_path} missing {pushd_line}")
 
             # Verify pushd relative expression resolves to repository root.
-            rel_expr = pushd_line.split('"%~dp0', 1)[1].rstrip('"')
+            rel_expr = pushd_line.split('"%~dp0', 1)[1].rstrip('"').replace("\\", "/")
             resolved = (path.parent / rel_expr).resolve() if rel_expr else path.parent.resolve()
             self.assertEqual(resolved, expected_root.resolve(), f"{rel_path} pushd resolves to {resolved}")
 
