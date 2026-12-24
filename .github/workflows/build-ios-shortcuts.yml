@@ -1,4 +1,4 @@
-name: Build and Sign iOS Shortcuts
+name: Build iOS Shortcuts and Run Tests
 
 on:
   workflow_dispatch:
@@ -7,50 +7,39 @@ on:
       - main
     paths:
       - "ios/**"
+      - "flclash_auto_update/**"
+      - "tests/**"
       - ".github/workflows/build-ios-shortcuts.yml"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-sign:
-    runs-on: macos-latest
+  test-and-build-unsigned:
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build unsigned .shortcut files
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -t . -v
+
+      - name: Build unsigned .shortcut artifacts
         run: |
-          python3 ios/build_shortcuts.py --out-dir ios/dist
+          python ios/build_shortcuts.py --out-dir ios/dist
           ls -lh ios/dist/
 
-      - name: Sign shortcuts with macOS shortcuts CLI
-        run: |
-          mkdir -p ios/signed
-          for file in ios/dist/*.shortcut; do
-            name="$(basename "$file")"
-            echo "Signing $name ..."
-            /usr/bin/shortcuts sign --mode anyone --input "$file" --output "ios/signed/$name"
-            test -s "ios/signed/$name"
-          done
-          ls -lh ios/signed/
-
-      - name: Upload signed shortcut artifacts
+      - name: Upload unsigned shortcut artifacts (for local macOS signing)
         uses: actions/upload-artifact@v4
         with:
-          name: ios-shadowrocket-shortcuts
-          path: ios/signed/*.shortcut
-
-      - name: Publish signed shortcuts to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="ios-shortcuts"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" ios/signed/*.shortcut --clobber
-          else
-            gh release create "$TAG" ios/signed/*.shortcut \
-              --title "iOS Shadowrocket Shortcuts (Apple Signed)" \
-              --notes "Apple-signed iOS Shortcuts for one-tap Shadowrocket 3.1 module & 3.2 subscription import."
-          fi
+          name: ios-shadowrocket-shortcuts-unsigned
+          path: ios/dist/*.shortcut

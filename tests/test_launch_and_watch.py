@@ -769,6 +769,7 @@ class TestNewBatScripts(unittest.TestCase):
                     "--uninstall-watcher --verbose",
                     "--install-task --verbose",
                     "--uninstall-task --verbose",
+                    "--ios-import --verbose",
                 ],
             ),
             "scripts/01_首次登录绑定.bat": (

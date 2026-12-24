@@ -19,12 +19,13 @@ echo   [5] 安装“打开 FlClash 自动监听”任务 (--install-watcher --ve
 echo   [6] 卸载“打开 FlClash 自动监听”任务 (--uninstall-watcher --verbose)
 echo   [7] 安装“开机 + 每日定时检测”任务 (--install-task --verbose)
 echo   [8] 卸载“开机 + 每日定时检测”任务 (--uninstall-task --verbose)
+echo   [9] iPhone 小火箭一键导入（局域网扫码直导 3.1 ^& 3.2）(--ios-import --verbose)
 echo   [0] 退出
 echo.
 echo ============================================================
 :PROMPT
 set "CHOICE="
-set /p "CHOICE=请输入选项编号 [0-8]: "
+set /p "CHOICE=请输入选项编号 [0-9]: "
 if not defined CHOICE (
     timeout /t 0 >nul 2>&1
     if errorlevel 1 (
@@ -102,9 +103,14 @@ if "!CHOICE!"=="8" (
     set "TASK_NAME=卸载开机 + 每日定时检测任务"
     goto RUN
 )
+if "!CHOICE!"=="9" (
+    set "ARGS=--ios-import --verbose"
+    set "TASK_NAME=iPhone 小火箭局域网扫码一键导入"
+    goto RUN
+)
 
 echo.
-echo [提示] 无效选项: !CHOICE! ，请输入 0 到 8 之间的数字。
+echo [提示] 无效选项: !CHOICE! ，请输入 0 到 9 之间的数字。
 timeout /t 2 >nul 2>&1
 goto MENU
 

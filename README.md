@@ -221,14 +221,16 @@ flclash-auto-update/
 │   ├── flclash_ctl.py
 │   └── notifier.py
 ├── ios/
-│   ├── build_shortcuts.py               # 生成 iOS Shadowrocket 3.1/3.2 快捷指令
-│   └── README.md                        # iPhone 一键安装与使用说明
+│   ├── build_shortcuts.py               # 生成未签名 iOS .shortcut 文件（Mac 备选）
+│   ├── bookmarklet.js                   # iPhone Safari 一键书签（出门在外免电脑）
+│   └── README.md                        # iPhone 扫码直导 3.1/3.2 与书签说明
 └── tests/
     ├── __init__.py
     ├── test_cli_and_browser.py
     ├── test_config.py
     ├── test_fetcher.py
     ├── test_flclash_ctl.py
+    ├── test_ios_server.py
     ├── test_ios_shortcuts.py
     └── test_launch_and_watch.py
 ```
@@ -248,6 +250,9 @@ python -m flclash_auto_update [选项]
   --watch              模式 B：前台/后台运行轻量进程监听器，检测新启动并自动触发更新
   --install-watcher    注册登录自启的进程监听任务（FlClashAutoUpdate_Watcher）
   --uninstall-watcher  卸载进程监听任务
+  --ios-import         启动局域网临时扫码页，供 iPhone 一键直导 Shadowrocket 3.1 & 3.2
+  --ios-timeout <sec>  --ios-import 自动关闭超时秒数（默认 300）
+  --ios-refresh        --ios-import 启动前强制通过浏览器刷新订阅链接
   --install-task       注册登录自启（+45s）与每日定时任务（使用 pythonw.exe 无黑框运行）
   --uninstall-task     卸载已注册的两个定时任务
   --config <path>      指定自定义 config.json 路径
@@ -281,9 +286,14 @@ python -m flclash_auto_update [选项]
 
 ---
 
-## iOS Shadowrocket 快捷指令（附加）
+## iOS Shadowrocket 一键导入（附加）
 
-如果你同时在 iPhone 上使用 Shadowrocket，可直接使用已通过 Apple 签名的快捷指令一键完成 **3.1 模块** 与 **3.2 订阅** 顺序导入，详见 [ios/README.md](ios/README.md)。
+如果你同时在 iPhone 上使用 Shadowrocket，无需手动搭快捷指令积木，也无需 Mac 签名：
+
+- **局域网扫码直导（最省心）**：在电脑双击 `管理工具.bat` 选 **`[9]`**（或运行 `python -m flclash_auto_update --ios-import`），iPhone 相机扫码即可按顺序一键导入 **3.1 模块** 与 **3.2 订阅**。
+- **Safari 一键书签（出门在外）**：使用 [ios/bookmarklet.js](ios/bookmarklet.js) 在教程页顶部弹出悬浮直导条。
+
+完整说明见 [ios/README.md](ios/README.md)。
 
 ---
 

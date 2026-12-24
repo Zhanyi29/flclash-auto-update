@@ -27,6 +27,7 @@ from .config import (
     save_state,
 )
 from .fetcher import FetchResult, fetch_and_validate_profile
+from .ios_server import serve_ios_import_page
 from .flclash_ctl import (
     SingleInstanceLock,
     atomic_write_profile,
@@ -878,6 +879,55 @@ def _run_update_locked(cfg: AppConfig, force: bool, logger: logging.Logger) -> i
     return 0
 
 
+def run_ios_import(
+    cfg: AppConfig,
+    logger: logging.Logger,
+    *,
+    timeout_seconds: int = 300,
+    refresh: bool = False,
+) -> int:
+    """Serve a temporary LAN QR/1-tap page for Shadowrocket 3.1 & 3.2 import."""
+    state = load_state(cfg.state_dir)
+    sub_url: str | None = None
+
+    if not refresh:
+        cached = state.get("last_url")
+        if isinstance(cached, str) and cached.strip():
+            sub_url = cached.strip()
+        if not sub_url and cfg.profile_id:
+            db_url = read_current_profile_url(cfg.flclash_data_dir, cfg.profile_id)
+            if db_url:
+                sub_url = db_url.strip()
+
+    if not sub_url:
+        if not cfg.tutorial_url:
+            msg = "未找到可用的订阅链接，且未在 config.json 中配置 tutorial_url。"
+            logger.error(msg)
+            print(f"[ERROR] {msg}")
+            return 1
+        logger.info(
+            "Refreshing subscription URL via browser for iOS import: %s",
+            redact_url(cfg.tutorial_url),
+        )
+        try:
+            sub_url = extract_subscription_url_via_browser(
+                tutorial_url=cfg.tutorial_url,
+                profile_dir=cfg.browser_profile_dir,
+                browser_channel=cfg.browser_channel,
+                login_wait_seconds=cfg.login_wait_seconds,
+            )
+        except Exception as exc:
+            logger.error("Failed to retrieve subscription URL for iOS import: %s", exc)
+            print(f"[ERROR] 获取订阅链接失败：{exc}")
+            return 1
+        state["last_url"] = sub_url
+        save_state(cfg.state_dir, state)
+
+    logger.info("Starting temporary LAN iOS import page for %s", redact_url(sub_url))
+    serve_ios_import_page(sub_url, timeout_seconds=timeout_seconds)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="flclash-auto-update",
@@ -934,6 +984,22 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Remove the background process watcher scheduled task.",
     )
+    mode.add_argument(
+        "--ios-import",
+        action="store_true",
+        help="Start a temporary LAN QR/1-tap import page for iOS Shadowrocket (3.1 & 3.2).",
+    )
+    parser.add_argument(
+        "--ios-timeout",
+        type=int,
+        default=300,
+        help="Auto-shutdown timeout in seconds for --ios-import (default: 300).",
+    )
+    parser.add_argument(
+        "--ios-refresh",
+        action="store_true",
+        help="Force refreshing subscription URL via browser before --ios-import.",
+    )
     parser.add_argument(
         "--config",
         type=Path,
@@ -975,6 +1041,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return install_watcher(cfg, config_path, logger)
         if args.uninstall_watcher:
             return uninstall_watcher(logger)
+        if args.ios_import:
+            return run_ios_import(
+                cfg,
+                logger,
+                timeout_seconds=args.ios_timeout,
+                refresh=args.ios_refresh,
+            )
         return run_update(cfg, force=args.force, logger=logger)
     except Exception as exc:
         logger.exception("Unhandled error: %s", exc)
