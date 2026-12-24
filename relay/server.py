@@ -120,7 +120,13 @@ def extract_uri_node_name(uri: str) -> str:
     scheme_low = scheme.lower()
 
     if scheme_low == "vmess":
-        decoded = _decode_b64_text(rest.split("#", 1)[0])
+        main_part = rest.split("#", 1)[0]
+        if "?" in main_part:
+            query_part = main_part.split("?", 1)[1]
+            for key, val in parse_qsl(query_part, keep_blank_values=True):
+                if key.lower() == "remarks" and val:
+                    return unquote(val).strip()
+        decoded = _decode_b64_text(main_part)
         if decoded:
             try:
                 obj = json.loads(decoded)
@@ -173,8 +179,11 @@ def reorder_shadowrocket_subscription(
     if not any("://" in line for line in lines):
         return raw_body
 
+    meta_lines = [line for line in lines if "://" not in line]
+    node_lines = [line for line in lines if "://" in line]
+
     if reorder_enabled and patterns:
-        entries = [(idx, line, extract_uri_node_name(line)) for idx, line in enumerate(lines)]
+        entries = [(idx, line, extract_uri_node_name(line)) for idx, line in enumerate(node_lines)]
         used_indices: set[int] = set()
         reordered_lines: list[str] = []
 
@@ -204,7 +213,7 @@ def reorder_shadowrocket_subscription(
         for idx, line, _ in entries:
             if idx not in used_indices:
                 reordered_lines.append(line)
-        lines = reordered_lines
+        node_lines = reordered_lines
 
     warn_label: str | None = None
     if warn_hours > 0:
@@ -218,9 +227,9 @@ def reorder_shadowrocket_subscription(
 
     if warn_label:
         notice_uri = f"ss://YWVzLTI1Ni1nY206bm9uZQ@127.0.0.1:1#{quote(warn_label, safe='')}"
-        lines.insert(0, notice_uri)
+        node_lines.insert(0, notice_uri)
 
-    encoded = base64.b64encode("\n".join(lines).encode("utf-8")) + b"\n"
+    encoded = base64.b64encode("\n".join(meta_lines + node_lines).encode("utf-8")) + b"\n"
     return encoded
 
 

@@ -272,9 +272,33 @@ class TestShadowrocketSortingAndAutoSync(unittest.TestCase):
 
     def test_extract_uri_node_name_all_schemes(self) -> None:
         self.assertEqual(relay_server.extract_uri_node_name(self._make_vmess("🇺🇸 美国-BGP-01【优化】")), "🇺🇸 美国-BGP-01【优化】")
+        self.assertEqual(
+            relay_server.extract_uri_node_name("vmess://YWJj?remarks=%F0%9F%87%AF%F0%9F%87%B5%20Pro-%E6%97%A5%E6%9C%AC-BGP-01%7Cv202611&obfs=none&alterId=0"),
+            "🇯🇵 Pro-日本-BGP-01|v202611",
+        )
         self.assertEqual(relay_server.extract_uri_node_name("vless://id@example.test:443#%F0%9F%87%AF%F0%9F%87%B5%20Pro-%E6%97%A5%E6%9C%AC-BGP-02"), "🇯🇵 Pro-日本-BGP-02")
         self.assertEqual(relay_server.extract_uri_node_name("ss://YWVz@example.test:443#Basic-Test"), "Basic-Test")
         self.assertEqual(relay_server.extract_uri_node_name(self._make_ssr("🇭🇰 Pro-香港-家庭宽带-01|v202611")), "🇭🇰 Pro-香港-家庭宽带-01|v202611")
+
+    def test_reorder_preserves_leading_status_and_remarks_headers(self) -> None:
+        lines = [
+            "STATUS=OK",
+            "REMARKS=ExampleSub",
+            self._make_vmess("🇸🇬 新加坡-01"),
+            "vmess://YWJj?remarks=%F0%9F%87%AF%F0%9F%87%B5%20Pro-%E6%97%A5%E6%9C%AC-BGP-01%7Cv202611&obfs=none",
+            self._make_vmess("🇺🇸 美国-BGP-01【优化】"),
+        ]
+        raw = base64.b64encode("\n".join(lines).encode("utf-8"))
+        out = relay_server.reorder_shadowrocket_subscription(
+            raw, relay_server._DEFAULT_PREFERRED_PATTERNS, cookie_hours_remaining=100.0, cookie_valid=True
+        )
+        dec = base64.b64decode(out).decode("utf-8").splitlines()
+        self.assertEqual(dec[0], "STATUS=OK")
+        self.assertEqual(dec[1], "REMARKS=ExampleSub")
+        self.assertEqual(
+            [relay_server.extract_uri_node_name(ln) for ln in dec[2:]],
+            ["🇺🇸 美国-BGP-01【优化】", "🇯🇵 Pro-日本-BGP-01|v202611", "🇸🇬 新加坡-01"],
+        )
 
     def test_reorder_shadowrocket_subscription_tiers_and_natural_sort(self) -> None:
         lines = [
