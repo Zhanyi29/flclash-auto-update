@@ -770,6 +770,7 @@ class TestNewBatScripts(unittest.TestCase):
                     "--install-task --verbose",
                     "--uninstall-task --verbose",
                     "--ios-import --verbose",
+                    "--sync-relay-cookie --verbose",
                 ],
             ),
             "scripts/01_首次登录绑定.bat": (

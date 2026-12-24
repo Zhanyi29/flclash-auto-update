@@ -1,0 +1,10 @@
+services:
+  flclash-relay:
+    build: .
+    container_name: flclash-relay
+    restart: unless-stopped
+    ports:
+      - "18923:18923"
+    volumes:
+      - ./relay_config.json:/app/relay_config.json:ro
+      - ./relay_state:/data

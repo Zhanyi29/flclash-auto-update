@@ -1,0 +1,11 @@
+{
+  "host": "0.0.0.0",
+  "port": 18923,
+  "secret_token": "REPLACE_WITH_A_RANDOM_32_CHAR_TOKEN",
+  "tutorial_url": "https://your-provider.example.com/user/tutorial?os=iOS&client=Shadowrocket",
+  "public_base_url": "",
+  "cache_ttl_seconds": 600,
+  "upstream_proxy": "",
+  "allow_insecure_ip_tls": false,
+  "state_dir": "relay_state"
+}

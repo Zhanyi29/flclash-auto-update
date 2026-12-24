@@ -19,6 +19,8 @@ build/
 *.egg-info/
 ios/dist/
 ios/signed/
+relay/relay_config.json
+relay/relay_state/
 
 # OS / Editor
 Thumbs.db

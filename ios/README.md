@@ -1,6 +1,8 @@
 # iOS Shadowrocket 一键导入（免手动搭积木）
 
-> **说明**：Apple 要求使用已登录 iCloud 的真实 Mac 才能对 `.shortcut` 文件签名（`shortcuts sign --mode anyone`），GitHub Actions 托管的 `macos-latest` 会报错 `Error: In order to do this, you must be signed into iCloud.`。因此本项目提供**无需苹果签名、无需手动搭建快捷指令积木**的两种开箱即用方案，并保留 Mac 本地签名构建脚本作为备选。
+> **最彻底方案（零手机操作、无视上游每日换链）**：如果你有腾讯云轻量云或任意 Linux VPS，推荐直接部署 [**`relay/` 轻量云固定中转订阅服务**](../relay/README.md)——iPhone 小火箭只需导入一次永久地址，之后打开即自动刷新，电脑只需约每周点一次 **`管理工具.bat` `[10]`** 续期 Cookie。
+>
+> **说明**：Apple 要求使用已登录 iCloud 的真实 Mac 才能对 `.shortcut` 文件签名（`shortcuts sign --mode anyone`），GitHub Actions 托管的 `macos-latest` 会报错 `Error: In order to do this, you must be signed into iCloud.`。因此本项目同时提供以下无需苹果签名的本地/书签备选方案。
 
 ---
 

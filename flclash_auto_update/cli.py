@@ -28,6 +28,7 @@ from .config import (
 )
 from .fetcher import FetchResult, fetch_and_validate_profile
 from .ios_server import serve_ios_import_page
+from .relay_sync import sync_relay_cookie
 from .flclash_ctl import (
     SingleInstanceLock,
     atomic_write_profile,
@@ -989,6 +990,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Start a temporary LAN QR/1-tap import page for iOS Shadowrocket (3.1 & 3.2).",
     )
+    mode.add_argument(
+        "--sync-relay-cookie",
+        action="store_true",
+        help="Extract cookies from the isolated browser profile and push them to your self-hosted relay.",
+    )
+    parser.add_argument(
+        "--force-login",
+        action="store_true",
+        help="Force fresh manual browser login before --sync-relay-cookie.",
+    )
     parser.add_argument(
         "--ios-timeout",
         type=int,
@@ -1048,6 +1059,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 timeout_seconds=args.ios_timeout,
                 refresh=args.ios_refresh,
             )
+        if args.sync_relay_cookie:
+            return sync_relay_cookie(cfg, logger, force_login=args.force_login)
         return run_update(cfg, force=args.force, logger=logger)
     except Exception as exc:
         logger.exception("Unhandled error: %s", exc)

@@ -79,6 +79,8 @@ class AppConfig:
     watch_poll_seconds: float = 3.0
     watch_startup_grace_seconds: float = 8.0
     watch_update_on_new_day: bool = True
+    relay_url: str = ""
+    relay_secret_token: str = ""
     state_dir: Path = field(default_factory=lambda: Path("."))
 
     @property
@@ -411,6 +413,8 @@ def load_config(config_path: Path | None = None) -> AppConfig:
             0.0, float(data.get("watch_startup_grace_seconds", 8.0))
         ),
         watch_update_on_new_day=bool(data.get("watch_update_on_new_day", True)),
+        relay_url=str(data.get("relay_url") or "").strip().rstrip("/"),
+        relay_secret_token=str(data.get("relay_secret_token") or "").strip(),
         state_dir=state_dir,
     )
 

@@ -31,5 +31,7 @@
   "watch_poll_seconds": 3.0,
   "watch_startup_grace_seconds": 8.0,
   "watch_update_on_new_day": true,
+  "relay_url": "",
+  "relay_secret_token": "",
   "state_dir": ""
 }

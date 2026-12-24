@@ -1,0 +1,14 @@
+[Unit]
+Description=Self-hosted Shadowrocket & Clash subscription relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/flclash-auto-update/relay
+ExecStart=/usr/bin/python3 /opt/flclash-auto-update/relay/server.py --config /opt/flclash-auto-update/relay/relay_config.json
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
