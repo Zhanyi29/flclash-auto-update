@@ -220,12 +220,16 @@ flclash-auto-update/
 │   ├── fetcher.py
 │   ├── flclash_ctl.py
 │   └── notifier.py
+├── ios/
+│   ├── build_shortcuts.py               # 生成 iOS Shadowrocket 3.1/3.2 快捷指令
+│   └── README.md                        # iPhone 一键安装与使用说明
 └── tests/
     ├── __init__.py
     ├── test_cli_and_browser.py
     ├── test_config.py
     ├── test_fetcher.py
     ├── test_flclash_ctl.py
+    ├── test_ios_shortcuts.py
     └── test_launch_and_watch.py
 ```
 
@@ -274,6 +278,12 @@ python -m flclash_auto_update [选项]
 
 ### Q4: 定时任务触发时浏览器弹出来了
 说明 `%LOCALAPPDATA%\FlClashAutoUpdate\browser-profile\` 中保存的站点登录态已过期或触发了人机验证，直接在弹出的原版 Edge/Chrome 窗口中完成登录并**关闭该窗口**，Playwright 会自动读取已保存的会话继续提取新订阅并完成恢复。
+
+---
+
+## iOS Shadowrocket 快捷指令（附加）
+
+如果你同时在 iPhone 上使用 Shadowrocket，可直接使用已通过 Apple 签名的快捷指令一键完成 **3.1 模块** 与 **3.2 订阅** 顺序导入，详见 [ios/README.md](ios/README.md)。
 
 ---
 

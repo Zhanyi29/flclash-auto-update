@@ -17,6 +17,8 @@ venv/
 dist/
 build/
 *.egg-info/
+ios/dist/
+ios/signed/
 
 # OS / Editor
 Thumbs.db

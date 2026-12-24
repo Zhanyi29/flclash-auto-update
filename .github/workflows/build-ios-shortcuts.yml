@@ -1,0 +1,56 @@
+name: Build and Sign iOS Shortcuts
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "ios/**"
+      - ".github/workflows/build-ios-shortcuts.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-sign:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build unsigned .shortcut files
+        run: |
+          python3 ios/build_shortcuts.py --out-dir ios/dist
+          ls -lh ios/dist/
+
+      - name: Sign shortcuts with macOS shortcuts CLI
+        run: |
+          mkdir -p ios/signed
+          for file in ios/dist/*.shortcut; do
+            name="$(basename "$file")"
+            echo "Signing $name ..."
+            /usr/bin/shortcuts sign --mode anyone --input "$file" --output "ios/signed/$name"
+            test -s "ios/signed/$name"
+          done
+          ls -lh ios/signed/
+
+      - name: Upload signed shortcut artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-shadowrocket-shortcuts
+          path: ios/signed/*.shortcut
+
+      - name: Publish signed shortcuts to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="ios-shortcuts"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ios/signed/*.shortcut --clobber
+          else
+            gh release create "$TAG" ios/signed/*.shortcut \
+              --title "iOS Shadowrocket Shortcuts (Apple Signed)" \
+              --notes "Apple-signed iOS Shortcuts for one-tap Shadowrocket 3.1 module & 3.2 subscription import."
+          fi
