@@ -63,6 +63,13 @@ sudo systemctl enable --now flclash-relay
 - 如果 Cookie 已过期或剩余不足 12 小时，会自动弹出原版 Edge/Chrome 让你登录一次后关闭窗口，再自动上传。
 
 > 以后每当官网的“记住我” Cookie 到期（通常约 7 天一次），只需在电脑双击 `管理工具.bat` 按 **`10`** 续一次即可，**iPhone 上永远不用重导订阅**。
+>
+> **自动无感续期与过期提醒**：
+> - 电脑端每次执行 FlClash 更新或登录绑定后，若 `config.json` 中已配置 `relay_url` 与 `relay_secret_token`，会自动无头顺手同步最新 Cookie 到轻量云（失败仅记录警告，绝不影响电脑端更新）。
+> - 当云端 Cookie 已过期或剩余不足 `cookie_warn_hours`（默认 `24` 小时）时，会自动在小火箭节点列表最顶部插入一条本地提示项（`⚠️ 云端Cookie...`）。
+>
+> **云端节点优先级排序**：
+> - `/shadowrocket` 返回订阅前会按 `preferred_node_patterns`（默认：**美国优化 → 日本 Pro → 香港 Pro/Basic 家宽**）做分级正则 + 数字自然排序，且保持所有节点连接参数原样不变（可通过 `reorder_shadowrocket_nodes: false` 关闭）。
 
 ---
 

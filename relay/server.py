@@ -37,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -73,6 +73,155 @@ _IMPORT_SUBLINK_RE = re.compile(
 _ERROR_HTML_MARKERS = ("<!doctype", "<html", "发生错误", "404 错误", "页面不存在")
 _CHALLENGE_MARKERS = ("cf-turnstile", "challenges.cloudflare.com")
 _PLACEHOLDER_PREFIXES = ("replace_", "change_me", "your_", "example")
+_DEFAULT_PREFERRED_PATTERNS = [
+    "美国.*优化",
+    "Pro.*日本",
+    "Pro.*香港.*(?:家庭宽带|家宽)",
+    "香港.*(?:家庭宽带|家宽)",
+]
+_DIGIT_RE = re.compile(r"(\d+)")
+
+
+def _decode_b64_text(raw: str) -> str | None:
+    """Decode standard or URL-safe Base64 text with automatic padding."""
+    cleaned = "".join(raw.strip().split())
+    if not cleaned:
+        return None
+    pad = (-len(cleaned)) % 4
+    padded = cleaned + ("=" * pad)
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            data = decoder(padded.encode("ascii"))
+            return data.decode("utf-8")
+        except Exception:
+            continue
+    return None
+
+
+def _natural_sort_key(text: str) -> tuple[list[tuple[int, int | str]], str]:
+    """Build a sort key that compares embedded numbers numerically (01 < 02 < 10)."""
+    parts: list[tuple[int, int | str]] = []
+    for chunk in _DIGIT_RE.split(text):
+        if not chunk:
+            continue
+        if chunk.isdigit():
+            parts.append((0, int(chunk)))
+        else:
+            parts.append((1, chunk.casefold()))
+    return parts, text
+
+
+def extract_uri_node_name(uri: str) -> str:
+    """Extract the human-readable node name from common proxy share URIs."""
+    stripped = uri.strip()
+    if "://" not in stripped:
+        return ""
+    scheme, rest = stripped.split("://", 1)
+    scheme_low = scheme.lower()
+
+    if scheme_low == "vmess":
+        decoded = _decode_b64_text(rest.split("#", 1)[0])
+        if decoded:
+            try:
+                obj = json.loads(decoded)
+                if isinstance(obj, dict):
+                    return str(obj.get("ps") or "").strip()
+            except json.JSONDecodeError:
+                pass
+        if "#" in rest:
+            return unquote(rest.split("#", 1)[1]).strip()
+        return ""
+
+    if scheme_low == "ssr":
+        decoded = _decode_b64_text(rest.split("#", 1)[0])
+        if decoded and "/?" in decoded:
+            query_part = decoded.split("/?", 1)[1]
+            for key, val in parse_qsl(query_part, keep_blank_values=True):
+                if key.lower() == "remarks" and val:
+                    rem = _decode_b64_text(val)
+                    if rem is not None:
+                        return rem.strip()
+        if "#" in rest:
+            return unquote(rest.split("#", 1)[1]).strip()
+        return ""
+
+    if "#" in rest:
+        return unquote(rest.split("#", 1)[1]).strip()
+    return ""
+
+
+def reorder_shadowrocket_subscription(
+    raw_body: bytes,
+    patterns: list[str],
+    *,
+    reorder_enabled: bool = True,
+    cookie_hours_remaining: float | None = None,
+    cookie_valid: bool | None = None,
+    warn_hours: float = 24.0,
+) -> bytes:
+    """Reorder Base64 Shadowrocket URI lines by regex priority tiers and add expiry alert."""
+    try:
+        raw_text = raw_body.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw_body
+
+    decoded = _decode_b64_text(raw_text)
+    if decoded is None:
+        return raw_body
+
+    lines = [line.strip() for line in decoded.splitlines() if line.strip()]
+    if not any("://" in line for line in lines):
+        return raw_body
+
+    if reorder_enabled and patterns:
+        entries = [(idx, line, extract_uri_node_name(line)) for idx, line in enumerate(lines)]
+        used_indices: set[int] = set()
+        reordered_lines: list[str] = []
+
+        for raw_pat in patterns:
+            pat = str(raw_pat).strip()
+            if not pat:
+                continue
+            compiled: re.Pattern[str] | None = None
+            try:
+                compiled = re.compile(pat, re.IGNORECASE)
+            except re.error:
+                compiled = None
+
+            tier_hits: list[tuple[int, str, str]] = []
+            for idx, line, name in entries:
+                if idx in used_indices or not name:
+                    continue
+                matched = bool(compiled.search(name)) if compiled is not None else (pat.casefold() in name.casefold())
+                if matched:
+                    tier_hits.append((idx, line, name))
+
+            tier_hits.sort(key=lambda item: _natural_sort_key(item[2]))
+            for idx, line, _ in tier_hits:
+                used_indices.add(idx)
+                reordered_lines.append(line)
+
+        for idx, line, _ in entries:
+            if idx not in used_indices:
+                reordered_lines.append(line)
+        lines = reordered_lines
+
+    warn_label: str | None = None
+    if warn_hours > 0:
+        if cookie_valid is False or (
+            cookie_hours_remaining is not None and cookie_hours_remaining <= 0
+        ):
+            warn_label = "⚠️ 云端Cookie已过期-请电脑按10续期"
+        elif cookie_hours_remaining is not None and cookie_hours_remaining <= warn_hours:
+            hrs = max(0, int(cookie_hours_remaining))
+            warn_label = f"⚠️ 云端Cookie剩{hrs}h-请电脑按10续期"
+
+    if warn_label:
+        notice_uri = f"ss://YWVzLTI1Ni1nY206bm9uZQ@127.0.0.1:1#{quote(warn_label, safe='')}"
+        lines.insert(0, notice_uri)
+
+    encoded = base64.b64encode("\n".join(lines).encode("utf-8")) + b"\n"
+    return encoded
 
 
 class RelayError(RuntimeError):
@@ -198,6 +347,13 @@ class RelayConfig:
     upstream_proxy: str = ""
     allow_insecure_ip_tls: bool = False
     state_dir: Path = Path("relay_state")
+    preferred_node_patterns: list[str] | None = None
+    reorder_shadowrocket_nodes: bool = True
+    cookie_warn_hours: float = 24.0
+
+    def __post_init__(self) -> None:
+        if self.preferred_node_patterns is None:
+            self.preferred_node_patterns = list(_DEFAULT_PREFERRED_PATTERNS)
 
 
 def _validate_secret_token(token: str) -> str:
@@ -256,6 +412,15 @@ def load_relay_config(config_path: Path | None = None) -> RelayConfig:
     else:
         allow_insecure = bool(raw_insecure)
 
+    raw_patterns = data.get("preferred_node_patterns")
+    if isinstance(raw_patterns, list):
+        preferred_node_patterns = [str(p) for p in raw_patterns if str(p).strip()]
+    else:
+        preferred_node_patterns = list(_DEFAULT_PREFERRED_PATTERNS)
+
+    raw_reorder = data.get("reorder_shadowrocket_nodes", True)
+    reorder_enabled = bool(raw_reorder) if not isinstance(raw_reorder, str) else raw_reorder.lower() in ("1", "true", "yes", "on")
+
     return RelayConfig(
         host=str(_env_or("RELAY_HOST", "host", "0.0.0.0")).strip(),
         port=int(_env_or("RELAY_PORT", "port", 18923)),
@@ -266,6 +431,9 @@ def load_relay_config(config_path: Path | None = None) -> RelayConfig:
         upstream_proxy=str(_env_or("RELAY_UPSTREAM_PROXY", "upstream_proxy", "")).strip(),
         allow_insecure_ip_tls=allow_insecure,
         state_dir=state_dir,
+        preferred_node_patterns=preferred_node_patterns,
+        reorder_shadowrocket_nodes=reorder_enabled,
+        cookie_warn_hours=max(0.0, float(data.get("cookie_warn_hours", 24.0))),
     )
 
 
@@ -740,6 +908,17 @@ def create_relay_server(cfg: RelayConfig, engine: RelayEngine | None = None) -> 
                 body = _render_ios_page(
                     base_url, expected_token, active_engine.status_dict()
                 ).encode("utf-8")
+                if route == "shadowrocket":
+                    status = active_engine.status_dict()
+                    body = reorder_shadowrocket_subscription(
+                        body,
+                        cfg.preferred_node_patterns or [],
+                        reorder_enabled=cfg.reorder_shadowrocket_nodes,
+                        cookie_hours_remaining=status.get("cookie_hours_remaining"),
+                        cookie_valid=status.get("cookie_valid"),
+                        warn_hours=cfg.cookie_warn_hours,
+                    )
+
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
@@ -766,6 +945,17 @@ def create_relay_server(cfg: RelayConfig, engine: RelayEngine | None = None) -> 
                 except RelayError as exc:
                     self._send_json(502, {"ok": False, "error": str(exc)})
                     return
+
+                if route == "shadowrocket":
+                    status = active_engine.status_dict()
+                    body = reorder_shadowrocket_subscription(
+                        body,
+                        cfg.preferred_node_patterns or [],
+                        reorder_enabled=cfg.reorder_shadowrocket_nodes,
+                        cookie_hours_remaining=status.get("cookie_hours_remaining"),
+                        cookie_valid=status.get("cookie_valid"),
+                        warn_hours=cfg.cookie_warn_hours,
+                    )
 
                 self.send_response(200)
                 for k, v in headers.items():

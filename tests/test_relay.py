@@ -258,5 +258,123 @@ class TestRelaySyncAndCli(unittest.TestCase):
             self.assertEqual(rc, 1)
 
 
+class TestShadowrocketSortingAndAutoSync(unittest.TestCase):
+    @staticmethod
+    def _make_vmess(name: str) -> str:
+        payload = json.dumps({"v": "2", "ps": name, "add": "node.example.test", "port": "443"}, ensure_ascii=False)
+        return "vmess://" + base64.b64encode(payload.encode("utf-8")).decode("ascii")
+
+    @staticmethod
+    def _make_ssr(name: str) -> str:
+        rem = base64.urlsafe_b64encode(name.encode("utf-8")).decode("ascii").rstrip("=")
+        inner = f"node.example.test:443:origin:aes-256-cfb:plain:cGFzcw/?remarks={rem}"
+        return "ssr://" + base64.urlsafe_b64encode(inner.encode("utf-8")).decode("ascii").rstrip("=")
+
+    def test_extract_uri_node_name_all_schemes(self) -> None:
+        self.assertEqual(relay_server.extract_uri_node_name(self._make_vmess("🇺🇸 美国-BGP-01【优化】")), "🇺🇸 美国-BGP-01【优化】")
+        self.assertEqual(relay_server.extract_uri_node_name("vless://id@example.test:443#%F0%9F%87%AF%F0%9F%87%B5%20Pro-%E6%97%A5%E6%9C%AC-BGP-02"), "🇯🇵 Pro-日本-BGP-02")
+        self.assertEqual(relay_server.extract_uri_node_name("ss://YWVz@example.test:443#Basic-Test"), "Basic-Test")
+        self.assertEqual(relay_server.extract_uri_node_name(self._make_ssr("🇭🇰 Pro-香港-家庭宽带-01|v202611")), "🇭🇰 Pro-香港-家庭宽带-01|v202611")
+
+    def test_reorder_shadowrocket_subscription_tiers_and_natural_sort(self) -> None:
+        lines = [
+            "vless://id@example.test:443#🇩🇪 德国-BGP-01【优化】",
+            self._make_vmess("🇺🇸 美国-BGP-09【优化】"),
+            self._make_ssr("🇭🇰 Basic-香港-家庭宽带-02|v202611"),
+            self._make_vmess("🇯🇵 Pro-日本-BGP-06|v202611"),
+            self._make_vmess("🇺🇸 美国-BGP-01【优化】"),
+            self._make_ssr("🇭🇰 Pro-香港-家庭宽带-04|v202611"),
+            self._make_vmess("🇺🇸 美国-BGP-05【优化】"),
+            self._make_vmess("🇯🇵 Pro-日本-BGP-01|v202611"),
+            self._make_ssr("🇭🇰 Pro-香港-家庭宽带-01|v202611"),
+            self._make_vmess("🇸🇬 新加坡-01"),
+        ]
+        raw = base64.b64encode("\n".join(lines).encode("utf-8"))
+        out = relay_server.reorder_shadowrocket_subscription(
+            raw,
+            relay_server._DEFAULT_PREFERRED_PATTERNS,
+            reorder_enabled=True,
+            cookie_hours_remaining=100.0,
+            cookie_valid=True,
+            warn_hours=24.0,
+        )
+        decoded_lines = base64.b64decode(out).decode("utf-8").splitlines()
+        names = [relay_server.extract_uri_node_name(ln) for ln in decoded_lines]
+        self.assertEqual(
+            names,
+            [
+                "🇺🇸 美国-BGP-01【优化】",
+                "🇺🇸 美国-BGP-05【优化】",
+                "🇺🇸 美国-BGP-09【优化】",
+                "🇯🇵 Pro-日本-BGP-01|v202611",
+                "🇯🇵 Pro-日本-BGP-06|v202611",
+                "🇭🇰 Pro-香港-家庭宽带-01|v202611",
+                "🇭🇰 Pro-香港-家庭宽带-04|v202611",
+                "🇭🇰 Basic-香港-家庭宽带-02|v202611",
+                "🇩🇪 德国-BGP-01【优化】",
+                "🇸🇬 新加坡-01",
+            ],
+        )
+
+    def test_cookie_warning_injection(self) -> None:
+        raw = base64.b64encode(self._make_vmess("🇺🇸 美国-BGP-01【优化】").encode("utf-8"))
+        # Expiring soon (<24h)
+        out_soon = relay_server.reorder_shadowrocket_subscription(
+            raw, [], cookie_hours_remaining=10.5, cookie_valid=True, warn_hours=24.0
+        )
+        names_soon = [relay_server.extract_uri_node_name(ln) for ln in base64.b64decode(out_soon).decode("utf-8").splitlines()]
+        self.assertEqual(len(names_soon), 2)
+        self.assertIn("剩10h", names_soon[0])
+
+        # Invalid/expired cookie
+        out_exp = relay_server.reorder_shadowrocket_subscription(
+            raw, [], cookie_hours_remaining=50.0, cookie_valid=False, warn_hours=24.0
+        )
+        names_exp = [relay_server.extract_uri_node_name(ln) for ln in base64.b64decode(out_exp).decode("utf-8").splitlines()]
+        self.assertEqual(len(names_exp), 2)
+        self.assertIn("已过期", names_exp[0])
+
+        # Healthy cookie (>24h)
+        out_ok = relay_server.reorder_shadowrocket_subscription(
+            raw, [], cookie_hours_remaining=120.0, cookie_valid=True, warn_hours=24.0
+        )
+        names_ok = [relay_server.extract_uri_node_name(ln) for ln in base64.b64decode(out_ok).decode("utf-8").splitlines()]
+        self.assertEqual(names_ok, ["🇺🇸 美国-BGP-01【优化】"])
+
+    def test_maybe_auto_sync_relay_cookie_behavior(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            logger = logging.getLogger("test_auto_sync")
+            # Unconfigured -> skips cleanly
+            cfg_empty = AppConfig(tutorial_url="https://panel.example.test/user/tutorial", flclash_exe=p / "f.exe", flclash_data_dir=p / "c", state_dir=p / "s")
+            with mock.patch.object(cli, "extract_cookies_from_browser_profile") as mock_ext:
+                cli._maybe_auto_sync_relay_cookie(cfg_empty, logger)
+                mock_ext.assert_not_called()
+
+            # Configured -> pushes cookies
+            cfg = AppConfig(
+                tutorial_url="https://panel.example.test/user/tutorial",
+                flclash_exe=p / "f.exe",
+                flclash_data_dir=p / "c",
+                state_dir=p / "s",
+                relay_url="https://relay.example.test",
+                relay_secret_token="tok_1234567890abcdef",
+            )
+            fake_cookies = [{"name": "uid", "value": "1"}, {"name": "expire_in", "value": str(int(time.time()) + 7200)}]
+            with (
+                mock.patch.object(cli, "extract_cookies_from_browser_profile", return_value=fake_cookies),
+                mock.patch.object(cli, "push_cookies_to_relay", return_value={"ok": True, "cookie_hours_remaining": 2.0}) as mock_push,
+            ):
+                cli._maybe_auto_sync_relay_cookie(cfg, logger)
+                mock_push.assert_called_once()
+
+            # Network error -> swallowed gracefully (never raises)
+            with (
+                mock.patch.object(cli, "extract_cookies_from_browser_profile", return_value=fake_cookies),
+                mock.patch.object(cli, "push_cookies_to_relay", side_effect=RuntimeError("offline")),
+            ):
+                cli._maybe_auto_sync_relay_cookie(cfg, logger)
+
+
 if __name__ == "__main__":
     unittest.main()

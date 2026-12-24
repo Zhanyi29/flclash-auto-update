@@ -28,7 +28,12 @@ from .config import (
 )
 from .fetcher import FetchResult, fetch_and_validate_profile
 from .ios_server import serve_ios_import_page
-from .relay_sync import sync_relay_cookie
+from .relay_sync import (
+    extract_cookies_from_browser_profile,
+    get_cookie_hours_remaining,
+    push_cookies_to_relay,
+    sync_relay_cookie,
+)
 from .flclash_ctl import (
     SingleInstanceLock,
     atomic_write_profile,
@@ -349,6 +354,42 @@ def run_create_shortcut(
     return 0
 
 
+def _maybe_auto_sync_relay_cookie(cfg: AppConfig, logger: logging.Logger) -> None:
+    """Best-effort headless cookie sync to the configured cloud relay (never raises)."""
+    if not cfg.relay_url.strip() or not cfg.relay_secret_token.strip():
+        return
+    if not cfg.tutorial_url.strip():
+        return
+    try:
+        cookies = extract_cookies_from_browser_profile(
+            cfg.tutorial_url,
+            cfg.browser_profile_dir,
+            browser_channel=cfg.browser_channel,
+        )
+        if not cookies:
+            return
+        hours = get_cookie_hours_remaining(cookies)
+        if hours is not None and hours <= 0:
+            logger.debug("Skipping auto relay cookie sync: local cookies already expired.")
+            return
+        status = push_cookies_to_relay(
+            cfg.relay_url,
+            cfg.relay_secret_token,
+            cookies,
+            timeout=10.0,
+        )
+        if status.get("verify_error"):
+            logger.warning("Auto relay cookie sync verify warning: %s", status["verify_error"])
+        else:
+            logger.info(
+                "Auto-synced %d cookie(s) to relay (hours_remaining=%s).",
+                len(cookies),
+                status.get("cookie_hours_remaining"),
+            )
+    except Exception as exc:
+        logger.warning("Auto relay cookie sync skipped (non-fatal): %s", exc)
+
+
 def run_launch(cfg: AppConfig, logger: logging.Logger) -> int:
     """Mode A launcher: update (if needed/outside cooldown) then launch FlClash; offline-safe."""
     _warn_if_auto_run_disabled(cfg, logger)
@@ -460,6 +501,7 @@ def run_launch(cfg: AppConfig, logger: logging.Logger) -> int:
                 state["last_proxy_count"] = chosen_result.proxy_count
                 state["last_self_restart_ts"] = time.time()
                 save_state(cfg.state_dir, state)
+                _maybe_auto_sync_relay_cookie(cfg, logger)
                 notify(
                     "FlClash 启动前已更新",
                     f"共 {chosen_result.proxy_count} 个节点，正在启动 FlClash。",
@@ -647,6 +689,7 @@ def run_setup_login(cfg: AppConfig, logger: logging.Logger) -> int:
     redacted = redact_url(sub_url)
     logger.info("Saved initial subscription URL to state.json: %s", redacted)
     print(f"[OK] 登录会话已保存，提取到订阅链接: {redacted}")
+    _maybe_auto_sync_relay_cookie(cfg, logger)
     notify("FlClash 登录绑定成功", "已保存登录会话与订阅链接，后续可自动更新。")
     return 0
 
@@ -856,6 +899,7 @@ def _run_update_locked(cfg: AppConfig, force: bool, logger: logging.Logger) -> i
     state["last_proxy_count"] = chosen_result.proxy_count
     state["last_self_restart_ts"] = time.time()
     save_state(cfg.state_dir, state)
+    _maybe_auto_sync_relay_cookie(cfg, logger)
 
     pref_note = ""
     if chosen_result.matched_preferred_nodes:

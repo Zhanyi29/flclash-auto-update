@@ -7,5 +7,13 @@
   "cache_ttl_seconds": 600,
   "upstream_proxy": "",
   "allow_insecure_ip_tls": false,
-  "state_dir": "relay_state"
+  "state_dir": "relay_state",
+  "reorder_shadowrocket_nodes": true,
+  "preferred_node_patterns": [
+    "美国.*优化",
+    "Pro.*日本",
+    "Pro.*香港.*(?:家庭宽带|家宽)",
+    "香港.*(?:家庭宽带|家宽)"
+  ],
+  "cookie_warn_hours": 24.0
 }
